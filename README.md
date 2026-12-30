@@ -8,9 +8,9 @@ Tested on **Anbernic RG35XX H** (`640x480`, Allwinner H700 / Mali-G31, muOS `260
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/83dfa1a9-96e1-4231-8f81-7960802b4919" width="49%" alt="LiveWall screenshot 1" />
-  <img src="https://github.com/user-attachments/assets/7e48933e-e83b-47bb-91cc-5da6a07fc85b" width="49%" alt="LiveWall screenshot 2" />
+  <img src="https://github.com/user-attachments/assets/80e58d74-f86b-4024-9871-b66ddccc51c6" width="49%" alt="LiveWall screenshot 2" />
   <br />
-  <img src="https://github.com/user-attachments/assets/cfcec9d6-5249-42b6-8d57-f6c68a9d84f8" width="49%" alt="LiveWall screenshot 3" />
+  <img src="https://github.com/user-attachments/assets/f4a90099-a581-4c18-99d3-2de0b72340e7" width="49%" alt="LiveWall screenshot 3" />
   <img src="https://github.com/user-attachments/assets/d4499012-2d17-470f-969c-1d8554c70631" width="49%" alt="LiveWall screenshot 4" />
 </p>
 
