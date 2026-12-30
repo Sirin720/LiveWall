@@ -1,0 +1,2052 @@
+use egui::{
+    self, Color32, ColorImage, CornerRadius, Pos2, Rect, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Vec2,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const UPLOAD_PORT: u16 = 8765;
+const THEMES_ROOT: &str = "/mnt/mmc/MUOS/theme";
+const LIVE_THEME_NAME: &str = "LiveWall";
+const BASE_SOURCE_THEME: &str = "MustardOS";
+const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mov", "mkv", "m4v"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab { Video, Theme, Workshop, Downloads }
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum FitMode { Cover, Fit, Stretch }
+impl FitMode {
+    fn label(self) -> &'static str { match self { FitMode::Cover => "Cover 4:3", FitMode::Fit => "Fit", FitMode::Stretch => "Stretch" } }
+    fn id(self) -> &'static str { match self { FitMode::Cover => "cover", FitMode::Fit => "fit", FitMode::Stretch => "stretch" } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ShadeLevel { Off, Subtle, Medium, Strong }
+impl ShadeLevel {
+    fn label(self) -> &'static str { match self { ShadeLevel::Off => "Off", ShadeLevel::Subtle => "Subtle", ShadeLevel::Medium => "Medium", ShadeLevel::Strong => "Strong" } }
+    fn alpha(self) -> f32 { match self { ShadeLevel::Off => 0.0, ShadeLevel::Subtle => 0.28, ShadeLevel::Medium => 0.48, ShadeLevel::Strong => 0.68 } }
+    fn id(self) -> &'static str { match self { ShadeLevel::Off => "0", ShadeLevel::Subtle => "28", ShadeLevel::Medium => "48", ShadeLevel::Strong => "68" } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Quality { Compact, Balanced, High }
+impl Quality {
+    fn label(self) -> &'static str { match self { Quality::Compact => "Compact", Quality::Balanced => "Balanced", Quality::High => "High" } }
+    fn crf(self) -> &'static str { match self { Quality::Compact => "26", Quality::Balanced => "21", Quality::High => "18" } }
+    fn bitrate(self) -> &'static str { match self { Quality::Compact => "1100k", Quality::Balanced => "2400k", Quality::High => "3600k" } }
+    fn mpeg4_q(self) -> &'static str { match self { Quality::Compact => "6", Quality::Balanced => "3", Quality::High => "2" } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum HomeLayout { BottomDock, Compact4x2, SideRail, MinimalList }
+impl HomeLayout {
+    const ALL: &'static [HomeLayout] = &[HomeLayout::BottomDock, HomeLayout::Compact4x2, HomeLayout::SideRail, HomeLayout::MinimalList];
+    fn label(self) -> &'static str { match self { HomeLayout::BottomDock => "Bottom Dock", HomeLayout::Compact4x2 => "4x2 Grid", HomeLayout::SideRail => "Side Rail", HomeLayout::MinimalList => "List" } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum GamesLayout { Grid3x2, Grid4x2, List }
+impl GamesLayout {
+    const ALL: &'static [GamesLayout] = &[GamesLayout::Grid3x2, GamesLayout::Grid4x2, GamesLayout::List];
+    fn label(self) -> &'static str { match self { GamesLayout::Grid3x2 => "Grid 3x2", GamesLayout::Grid4x2 => "Grid 4x2", GamesLayout::List => "List" } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum PalettePreset { Auto, Neutral, Ice, Sage, Amber, Rose, Violet }
+impl PalettePreset {
+    const ALL: &'static [PalettePreset] = &[PalettePreset::Auto, PalettePreset::Neutral, PalettePreset::Ice, PalettePreset::Sage, PalettePreset::Amber, PalettePreset::Rose, PalettePreset::Violet];
+    fn label(self) -> &'static str { match self { PalettePreset::Auto => "Auto", PalettePreset::Neutral => "Neutral", PalettePreset::Ice => "Ice", PalettePreset::Sage => "Sage", PalettePreset::Amber => "Amber", PalettePreset::Rose => "Rose", PalettePreset::Violet => "Violet" } }
+}
+
+#[derive(Clone, Copy)]
+struct ThemePalette { base: [u8; 3], focus: [u8; 3], border: [u8; 3], text: [u8; 3], muted_border: [u8; 3] }
+impl ThemePalette {
+    fn neutral() -> Self { Self { base: [16, 17, 20], focus: [46, 50, 58], border: [206, 212, 222], text: [240, 242, 245], muted_border: [175, 182, 194] } }
+    fn from_preset(preset: PalettePreset, auto_pal: ThemePalette) -> Self {
+        match preset {
+            PalettePreset::Auto => auto_pal,
+            PalettePreset::Neutral => Self::neutral(),
+            PalettePreset::Ice => Self { base: [10, 17, 30], focus: [26, 49, 82], border: [154, 210, 245], text: [236, 243, 250], muted_border: [154, 184, 219] },
+            PalettePreset::Sage => Self { base: [14, 20, 18], focus: [31, 48, 41], border: [196, 223, 207], text: [237, 241, 238], muted_border: [178, 198, 187] },
+            PalettePreset::Amber => Self { base: [22, 17, 12], focus: [62, 46, 28], border: [236, 204, 154], text: [246, 241, 232], muted_border: [206, 188, 162] },
+            PalettePreset::Rose => Self { base: [22, 15, 18], focus: [62, 37, 46], border: [232, 182, 196], text: [245, 238, 241], muted_border: [204, 174, 184] },
+            PalettePreset::Violet => Self { base: [16, 14, 24], focus: [44, 38, 70], border: [194, 184, 238], text: [240, 238, 248], muted_border: [178, 174, 206] },
+        }
+    }
+    fn base_c32(self, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(self.base[0], self.base[1], self.base[2], a) }
+    fn focus_c32(self, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(self.focus[0], self.focus[1], self.focus[2], a) }
+    fn border_c32(self, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(self.border[0], self.border[1], self.border[2], a) }
+}
+
+fn hex_rgb(c: [u8; 3]) -> String { format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]) }
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s; let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs()); let m = l - c / 2.0;
+    let (r, g, b) = if h < 60.0 { (c, x, 0.0) } else if h < 120.0 { (x, c, 0.0) } else if h < 180.0 { (0.0, c, x) } else if h < 240.0 { (0.0, x, c) } else if h < 300.0 { (x, 0.0, c) } else { (c, 0.0, x) };
+    [((r + m) * 255.0).clamp(0.0, 255.0) as u8, ((g + m) * 255.0).clamp(0.0, 255.0) as u8, ((b + m) * 255.0).clamp(0.0, 255.0) as u8]
+}
+
+fn compute_auto_palette(img: &ColorImage) -> ThemePalette {
+    let (mut ss, mut sc, mut ws) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for px in img.pixels.iter().step_by((img.pixels.len() / 2000).max(1)) {
+        let (r, g, b) = (px.r() as f32 / 255.0, px.g() as f32 / 255.0, px.b() as f32 / 255.0);
+        let (mx, mn) = (r.max(g).max(b), r.min(g).min(b)); let d = mx - mn; let l = (mx + mn) * 0.5;
+        if d < 0.08 || l < 0.10 || l > 0.90 { continue; }
+        let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(0.001);
+        let mut h = if (mx - r).abs() < 0.0001 { 60.0 * (((g - b) / d) % 6.0) } else if (mx - g).abs() < 0.0001 { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
+        if h < 0.0 { h += 360.0; }
+        let w = (s * (1.0 - (l - 0.5).abs() * 1.4)).max(0.0) as f64;
+        let rad = (h as f64).to_radians(); ss += rad.sin() * w; sc += rad.cos() * w; ws += w;
+    }
+    if ws < 1.0 { return ThemePalette::neutral(); }
+    let mut hue = ss.atan2(sc).to_degrees() as f32; if hue < 0.0 { hue += 360.0; }
+    ThemePalette { base: hsl_to_rgb(hue, 0.24, 0.07), focus: hsl_to_rgb(hue, 0.34, 0.18), border: hsl_to_rgb(hue, 0.44, 0.78), text: hsl_to_rgb(hue, 0.12, 0.94), muted_border: hsl_to_rgb(hue, 0.20, 0.74) }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AppSettings {
+    fit: FitMode, brightness: f32, speed: f32, shade: ShadeLevel, start_sec: u32, length_sec: u32, quality: Quality,
+    target_bg: bool, target_screensaver: bool, /* target_bootlogo removed */ home_layout: HomeLayout, games_layout: GamesLayout,
+    palette: PalettePreset, card_alpha: u8, corner_radius: u8, show_home_label: bool, show_status_bar: bool, show_grid_text: bool,
+}
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self { fit: FitMode::Cover, brightness: 1.0, speed: 1.0, shade: ShadeLevel::Subtle, start_sec: 0, length_sec: 0, quality: Quality::Balanced, target_bg: true, target_screensaver: true,  home_layout: HomeLayout::BottomDock, games_layout: GamesLayout::Grid3x2, palette: PalettePreset::Auto, card_alpha: 120, corner_radius: 14, show_home_label: true, show_status_bar: true, show_grid_text: false }
+    }
+}
+
+#[derive(Clone)] struct VideoItem { name: String, path: PathBuf, size_bytes: u64 }
+#[derive(Clone, Default)] struct VideoMeta { width: u32, height: u32, duration: f64, fps: f64 }
+#[derive(Clone, Default, Serialize, Deserialize)] struct ActiveState { video_name: String }
+#[derive(Clone, Deserialize)] struct WorkshopItem { id: String, title: String, #[serde(default)] thumb: String, #[serde(default)] size: u64, #[serde(default)] res: String }
+
+#[derive(Clone)]
+struct DlHistoryItem { item: WorkshopItem, ok: bool, info: String }
+
+enum WorkerMsg {
+    PreviewFirst { path: PathBuf, img: ColorImage, auto_pal: ThemePalette },
+    PreviewAnim { path: PathBuf, frames: Vec<ColorImage> },
+    MetaLoaded { path: PathBuf, meta: VideoMeta },
+    ApplyProgress(String),
+    ApplyDone { ok: bool, msg: String, video_name: String },
+    WsResults { ok: bool, items: Vec<WorkshopItem>, err: String, page: u32 },
+    WsThumb { id: String, img: ColorImage },
+    QrImage(ColorImage),
+    QrDone { ok: bool, user: String, msg: String },
+    WsDownloadProgress(f32, String),
+    WebQrNeedLogin,
+    WsDownloadDone { ok: bool, msg: String, file_name: String },
+    RefreshNeeded,
+}
+
+fn fnv1a64(s: &str) -> u64 { let mut h: u64 = 0xcbf29ce484222325; for b in s.as_bytes() { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); } h }
+fn human_size(bytes: u64) -> String { if bytes >= 1048576 { format!("{:.1} MB", bytes as f64 / 1048576.0) } else if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{} B", bytes) } }
+fn detect_app_dir() -> PathBuf { std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from(".")) }
+fn detect_local_ip() -> String {
+    if let Ok(out) = Command::new("sh").arg("-c").arg("ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"src\") print $(i+1)}' | head -n1").output() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string(); if !s.is_empty() { return s; }
+    }
+    "192.168.1.43".to_string()
+}
+fn is_video_file(path: &Path) -> bool { path.extension().and_then(|e| e.to_str()).map(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false) }
+fn scan_videos(dir: &Path) -> Vec<VideoItem> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && is_video_file(&p) {
+                out.push(VideoItem { name: p.file_name().unwrap_or_default().to_string_lossy().to_string(), path: p, size_bytes: entry.metadata().map(|m| m.len()).unwrap_or(0) });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())); out
+}
+fn probe_video(path: &Path) -> VideoMeta {
+    let mut meta = VideoMeta::default();
+    if let Ok(o) = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate,duration", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1"]).arg(path).output() {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "width" => meta.width = v.trim().parse().unwrap_or(0),
+                    "height" => meta.height = v.trim().parse().unwrap_or(0),
+                    "duration" => if let Ok(d) = v.trim().parse::<f64>() { if d > meta.duration { meta.duration = d; } },
+                    "r_frame_rate" => if let Some((a, b)) = v.trim().split_once('/') { let (na, nb): (f64, f64) = (a.parse().unwrap_or(0.0), b.parse().unwrap_or(1.0)); if nb > 0.0 { meta.fps = na / nb; } },
+                    _ => {}
+                }
+            }
+        }
+    }
+    meta
+}
+fn thumb_key(item: &VideoItem) -> String { format!("{:016x}", fnv1a64(&format!("{}|{}", item.name, item.size_bytes))) }
+fn decode_image_file(path: &Path) -> Option<ColorImage> {
+    let rgba = image::load_from_memory(&fs::read(path).ok()?).ok()?.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+fn load_or_make_thumb(item: &VideoItem, thumbs_dir: &Path) -> Option<ColorImage> {
+    let _ = fs::create_dir_all(thumbs_dir);
+    let tp = thumbs_dir.join(format!("{}_t.jpg", thumb_key(item)));
+    if tp.is_file() { if let Some(im) = decode_image_file(&tp) { return Some(im); } }
+    for ss in ["0.5", "0"] {
+        let ok = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-ss", ss, "-i"]).arg(&item.path).args(["-frames:v", "1", "-vf", "scale=280:210:force_original_aspect_ratio=increase,crop=280:210", "-q:v", "5"]).arg(&tp).status().map(|s| s.success()).unwrap_or(false);
+        if ok && tp.is_file() { if let Some(im) = decode_image_file(&tp) { return Some(im); } }
+    }
+    None
+}
+fn load_or_make_anim(item: &VideoItem, thumbs_dir: &Path) -> Vec<ColorImage> {
+    let _ = fs::create_dir_all(thumbs_dir);
+    let key = thumb_key(item); let mut cached = Vec::new();
+    for i in 1..=6 { let p = thumbs_dir.join(format!("{}_a{}.jpg", key, i)); if p.is_file() { if let Some(im) = decode_image_file(&p) { cached.push(im); } } }
+    if cached.len() >= 2 { return cached; }
+    let pattern = thumbs_dir.join(format!("{}_a%d.jpg", key));
+    let _ = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-skip_frame", "nokey", "-t", "9", "-i"]).arg(&item.path).args(["-vf", "fps=0.7,scale=240:180:force_original_aspect_ratio=increase,crop=240:180", "-frames:v", "6", "-q:v", "6"]).arg(&pattern).status();
+    let mut out = Vec::new();
+    for i in 1..=6 { let p = thumbs_dir.join(format!("{}_a{}.jpg", key, i)); if p.is_file() { if let Some(im) = decode_image_file(&p) { out.push(im); } } }
+    out
+}
+fn cache_key(item: &VideoItem, s: &AppSettings) -> String { format!("{:016x}", fnv1a64(&format!("{}|{}|{}|{:.2}|{:.2}|{}|{}|{}|{}", item.name, item.size_bytes, s.fit.id(), s.brightness, s.speed, s.shade.id(), s.start_sec, s.length_sec, s.quality.crf()))) }
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? { let entry = entry?; let (sp, dp) = (entry.path(), dst.join(entry.file_name())); if sp.is_dir() { copy_dir_recursive(&sp, &dp)?; } else if sp.is_file() { fs::copy(&sp, &dp)?; } }
+    Ok(())
+}
+fn patch_ini(path: &Path, updates: &[(&str, &str, String)]) -> std::io::Result<()> {
+    let mut lines: Vec<String> = fs::read_to_string(path).unwrap_or_default().lines().map(|l| l.to_string()).collect();
+    for (sec, key, val) in updates {
+        let sec_hdr = format!("[{}]", sec); let (mut sec_start, mut sec_end) = (None, lines.len());
+        for (i, line) in lines.iter().enumerate() { let t = line.trim(); if t.starts_with('[') && t.ends_with(']') { if sec_start.is_some() { sec_end = i; break; } if t.eq_ignore_ascii_case(&sec_hdr) { sec_start = Some(i); } } }
+        let new_line = format!("{} = {}", key, val);
+        if let Some(ss) = sec_start {
+            let mut replaced = false;
+            for line in lines.iter_mut().take(sec_end).skip(ss + 1) { if let Some((k, _)) = line.trim().split_once('=') { if k.trim().eq_ignore_ascii_case(key) { *line = new_line.clone(); replaced = true; break; } } }
+            if !replaced { lines.insert(sec_end, new_line); }
+        } else { if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() { lines.push(String::new()); } lines.push(sec_hdr); lines.push(new_line); }
+    }
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let mut out = lines.join("\n"); out.push('\n'); fs::write(path, out)
+}
+fn ensure_livewall_base_theme(app_dir: &Path, force_reset: bool) -> std::io::Result<PathBuf> {
+    let theme_dir = Path::new(THEMES_ROOT).join(LIVE_THEME_NAME);
+    let src_dir = Path::new(THEMES_ROOT).join(BASE_SOURCE_THEME);
+    if force_reset && theme_dir.exists() { let _ = fs::remove_dir_all(&theme_dir); }
+    let need_init = !theme_dir.join("name.txt").exists() || !theme_dir.join("scheme/global.ini").exists();
+    fs::create_dir_all(theme_dir.join("scheme"))?; fs::create_dir_all(theme_dir.join("640x480/scheme"))?; fs::create_dir_all(theme_dir.join("640x480/image/wall"))?;
+    if need_init {
+        if src_dir.is_dir() {
+            if !theme_dir.join("version.txt").exists() && src_dir.join("version.txt").exists() { let _ = fs::copy(src_dir.join("version.txt"), theme_dir.join("version.txt")); }
+            if !theme_dir.join("scheme/global.ini").exists() && src_dir.join("scheme/global.ini").exists() { let _ = fs::copy(src_dir.join("scheme/global.ini"), theme_dir.join("scheme/global.ini")); }
+            if !theme_dir.join("glyph").exists() && src_dir.join("glyph").is_dir() { let _ = copy_dir_recursive(&src_dir.join("glyph"), &theme_dir.join("glyph")); }
+            if !theme_dir.join("sound").exists() && src_dir.join("sound").is_dir() { let _ = copy_dir_recursive(&src_dir.join("sound"), &theme_dir.join("sound")); }
+            if !theme_dir.join("640x480/preview.png").exists() && src_dir.join("640x480/preview.png").exists() { let _ = fs::copy(src_dir.join("640x480/preview.png"), theme_dir.join("640x480/preview.png")); }
+        }
+        let dock_src = app_dir.join("assets/dock");
+        if dock_src.is_dir() {
+            let (dg, dl) = (theme_dir.join("640x480/image/grid/muxlaunch"), theme_dir.join("glyph/muxlaunch"));
+            let _ = fs::create_dir_all(&dg); let _ = fs::create_dir_all(&dl);
+            if let Ok(rd) = fs::read_dir(&dl) { for e in rd.flatten() { let _ = fs::remove_file(e.path()); } }
+            let _ = copy_dir_recursive(&dock_src, &dg); let _ = copy_dir_recursive(&dock_src, &dl);
+        }
+        fs::write(theme_dir.join("name.txt"), LIVE_THEME_NAME)?;
+        fs::write(theme_dir.join("credits.txt"), "LiveWall - Dedicated muOS Live Wallpaper Theme")?;
+        if !theme_dir.join("version.txt").exists() { let _ = fs::write(theme_dir.join("version.txt"), "2606.0"); }
+    }
+    Ok(theme_dir)
+}
+fn write_livewall_inis(theme_dir: &Path, s: &AppSettings, pal: ThemePalette) -> std::io::Result<()> {
+    let (base_hex, focus_hex, border_hex, mborder_hex, text_hex) = (hex_rgb(pal.base), hex_rgb(pal.focus), hex_rgb(pal.border), hex_rgb(pal.muted_border), hex_rgb(pal.text));
+    let (ca, fa, r) = (s.card_alpha, s.card_alpha.saturating_add(75).min(235), s.corner_radius);
+    let hdr_alpha = if s.show_status_bar { "235" } else { "0" };
+    let lbl_alpha = if s.show_home_label { "185" } else { "0" };
+    let lbl_txt_alpha = if s.show_home_label { "255" } else { "0" };
+    let lbl_brd_alpha = if s.show_home_label { "110" } else { "0" };
+    let grid_txt_alpha = if s.show_grid_text { "225" } else { "0" };
+    let rl = r.min(14);
+    let updates: Vec<(&str, &str, String)> = vec![
+        ("background", "BACKGROUND", base_hex.clone()), ("background", "BACKGROUND_ALPHA", "0".into()), ("background", "BACKGROUND_GRADIENT_DIRECTION", "0".into()),
+        ("header", "HEADER_HEIGHT", "36".into()), ("header", "HEADER_BACKGROUND_ALPHA", "0".into()), ("header", "HEADER_TEXT", text_hex.clone()), ("header", "HEADER_TEXT_ALPHA", hdr_alpha.into()),
+        ("date", "DATETIME_TEXT", text_hex.clone()), ("date", "DATETIME_ALPHA", hdr_alpha.into()),
+        ("battery", "BATTERY_NORMAL", text_hex.clone()), ("battery", "BATTERY_NORMAL_ALPHA", hdr_alpha.into()),
+        ("network", "NETWORK_ACTIVE", text_hex.clone()), ("network", "NETWORK_ACTIVE_ALPHA", hdr_alpha.into()),
+        ("bluetooth", "BLUETOOTH_ACTIVE", border_hex.clone()), ("bluetooth", "BLUETOOTH_ACTIVE_ALPHA", hdr_alpha.into()),
+        ("footer", "FOOTER_HEIGHT", "36".into()), ("footer", "FOOTER_BACKGROUND_ALPHA", "0".into()), ("footer", "FOOTER_TEXT", text_hex.clone()), ("footer", "FOOTER_TEXT_ALPHA", "240".into()),
+        ("help", "HELP_BACKGROUND", base_hex.clone()), ("help", "HELP_BACKGROUND_ALPHA", "230".into()), ("help", "HELP_BORDER", border_hex.clone()), ("help", "HELP_BORDER_ALPHA", "110".into()), ("help", "HELP_TITLE", text_hex.clone()), ("help", "HELP_RADIUS", rl.to_string()),
+        ("grid", "BACKGROUND_ALPHA", "0".into()), ("grid", "CELL_RADIUS", r.to_string()), ("grid", "CELL_BORDER_WIDTH", "2".into()), ("grid", "CELL_SHADOW_WIDTH", "0".into()), ("grid", "CELL_SHADOW_X_OFFSET", "0".into()), ("grid", "CELL_SHADOW_Y_OFFSET", "0".into()),
+        ("grid", "CELL_DEFAULT_BACKGROUND", base_hex.clone()), ("grid", "CELL_DEFAULT_BACKGROUND_GRADIENT_COLOR", base_hex.clone()), ("grid", "CELL_DEFAULT_BACKGROUND_GRADIENT_DIRECTION", "0".into()), ("grid", "CELL_DEFAULT_BACKGROUND_ALPHA", ca.to_string()),
+        ("grid", "CELL_DEFAULT_BORDER", mborder_hex.clone()), ("grid", "CELL_DEFAULT_BORDER_ALPHA", "48".into()),
+        ("grid", "CELL_FOCUS_BACKGROUND", focus_hex.clone()), ("grid", "CELL_FOCUS_BACKGROUND_GRADIENT_COLOR", focus_hex.clone()), ("grid", "CELL_FOCUS_BACKGROUND_GRADIENT_DIRECTION", "0".into()), ("grid", "CELL_FOCUS_BACKGROUND_ALPHA", fa.to_string()),
+        ("grid", "CELL_FOCUS_BORDER", border_hex.clone()), ("grid", "CELL_FOCUS_BORDER_ALPHA", "235".into()),
+        ("grid", "CURRENT_ITEM_LABEL_BACKGROUND", base_hex.clone()), ("grid", "CURRENT_ITEM_LABEL_BACKGROUND_GRADIENT_COLOR", base_hex.clone()), ("grid", "CURRENT_ITEM_LABEL_BACKGROUND_GRADIENT_DIRECTION", "0".into()), ("grid", "CURRENT_ITEM_LABEL_BACKGROUND_ALPHA", lbl_alpha.into()),
+        ("grid", "CURRENT_ITEM_LABEL_TEXT", text_hex.clone()), ("grid", "CURRENT_ITEM_LABEL_TEXT_ALPHA", lbl_txt_alpha.into()), ("grid", "CURRENT_ITEM_LABEL_BORDER", border_hex.clone()), ("grid", "CURRENT_ITEM_LABEL_BORDER_ALPHA", lbl_brd_alpha.into()), ("grid", "CURRENT_ITEM_LABEL_RADIUS", rl.to_string()), ("grid", "CURRENT_ITEM_LABEL_SHADOW_WIDTH", "0".into()),
+        ("list", "LIST_DEFAULT_BACKGROUND", base_hex.clone()), ("list", "LIST_DEFAULT_BACKGROUND_ALPHA", (ca / 2).to_string()), ("list", "LIST_DEFAULT_TEXT", text_hex.clone()), ("list", "LIST_DEFAULT_GLYPH_RECOLOUR", text_hex.clone()),
+        ("list", "LIST_FOCUS_BACKGROUND", focus_hex.clone()), ("list", "LIST_FOCUS_BACKGROUND_ALPHA", fa.to_string()), ("list", "LIST_FOCUS_INDICATOR", border_hex.clone()), ("list", "LIST_FOCUS_TEXT", text_hex.clone()),
+        ("bar", "BAR_BACKGROUND", base_hex.clone()), ("bar", "BAR_BORDER", border_hex.clone()), ("bar", "BAR_PROGRESS_ACTIVE_BACKGROUND", border_hex.clone()), ("bar", "BAR_ICON", text_hex.clone()),
+        ("notification", "MSG_BACKGROUND", base_hex.clone()), ("notification", "MSG_BORDER", border_hex.clone()), ("notification", "MSG_TEXT", text_hex.clone()),
+        ("keyboard", "OSK_BACKGROUND", base_hex.clone()), ("keyboard", "OSK_BORDER", border_hex.clone()), ("keyboard", "OSK_ITEM_BACKGROUND_FOCUS", focus_hex.clone()), ("keyboard", "OSK_ITEM_BORDER_FOCUS", border_hex.clone()), ("keyboard", "OSK_TEXT_FOCUS", text_hex.clone()),
+        ("glyph", "LIST", "0".into()), ("glyph", "FOOTER", "0".into()), ("glyph", "HEADER", "0".into()), ("glyph", "GRID", "0".into()),
+    ];
+    patch_ini(&theme_dir.join("scheme/global.ini"), &updates)?;
+    let la = ca / 2;
+    let launch_ini = match s.home_layout {
+        HomeLayout::BottomDock => format!("[background]\nBACKGROUND_ALPHA = 0\nBACKGROUND_GRADIENT_DIRECTION = 0\n\n[header]\nHEADER_BACKGROUND_ALPHA = 0\nHEADER_TEXT_ALPHA = 0\n\n[footer]\nFOOTER_HEIGHT = 36\nFOOTER_BACKGROUND_ALPHA = 0\nFOOTER_TEXT_ALPHA = 240\n\n[grid]\nNAVIGATION_TYPE = 2\nLOCATION_X = 16\nLOCATION_Y = 362\nCOLUMN_COUNT = 8\nROW_COUNT = 1\nCOLUMN_WIDTH = 76\nROW_HEIGHT = 70\nCELL_WIDTH = 66\nCELL_HEIGHT = 62\nCELL_RADIUS = {r}\nCELL_BORDER_WIDTH = 2\nCELL_SHADOW_WIDTH = 0\nCELL_SHADOW_X_OFFSET = 0\nCELL_SHADOW_Y_OFFSET = 0\nCELL_IMAGE_PADDING_TOP = 0\nCELL_DEFAULT_BACKGROUND = {base_hex}\nCELL_DEFAULT_BACKGROUND_ALPHA = {ca}\nCELL_DEFAULT_BORDER = {mborder_hex}\nCELL_DEFAULT_BORDER_ALPHA = 48\nCELL_DEFAULT_IMAGE_ALPHA = 235\nCELL_DEFAULT_IMAGE_RECOLOUR_ALPHA = 0\nCELL_DEFAULT_TEXT_ALPHA = 0\nCELL_FOCUS_BACKGROUND = {focus_hex}\nCELL_FOCUS_BACKGROUND_ALPHA = {fa}\nCELL_FOCUS_BORDER = {border_hex}\nCELL_FOCUS_BORDER_ALPHA = 235\nCELL_FOCUS_IMAGE_ALPHA = 255\nCELL_FOCUS_IMAGE_RECOLOUR_ALPHA = 0\nCELL_FOCUS_TEXT_ALPHA = 0\nCURRENT_ITEM_LABEL_WIDTH = 190\nCURRENT_ITEM_LABEL_HEIGHT = 28\nCURRENT_ITEM_LABEL_RADIUS = {rl}\nCURRENT_ITEM_LABEL_BACKGROUND = {base_hex}\nCURRENT_ITEM_LABEL_BACKGROUND_ALPHA = {lbl_alpha}\nCURRENT_ITEM_LABEL_TEXT_ALPHA = {lbl_txt_alpha}\nCURRENT_ITEM_LABEL_BORDER_ALPHA = {lbl_brd_alpha}\nCURRENT_ITEM_LABEL_OFFSET_Y = -124\n"),
+        HomeLayout::Compact4x2 => format!("[background]\nBACKGROUND_ALPHA = 0\nBACKGROUND_GRADIENT_DIRECTION = 0\n\n[header]\nHEADER_BACKGROUND_ALPHA = 0\nHEADER_TEXT_ALPHA = 0\n\n[footer]\nFOOTER_HEIGHT = 36\nFOOTER_BACKGROUND_ALPHA = 0\nFOOTER_TEXT_ALPHA = 240\n\n[grid]\nNAVIGATION_TYPE = 2\nLOCATION_X = 60\nLOCATION_Y = 112\nCOLUMN_COUNT = 4\nROW_COUNT = 2\nCOLUMN_WIDTH = 130\nROW_HEIGHT = 124\nCELL_WIDTH = 112\nCELL_HEIGHT = 104\nCELL_RADIUS = {r}\nCELL_BORDER_WIDTH = 2\nCELL_SHADOW_WIDTH = 0\nCELL_SHADOW_X_OFFSET = 0\nCELL_SHADOW_Y_OFFSET = 0\nCELL_IMAGE_PADDING_TOP = 0\nCELL_DEFAULT_BACKGROUND = {base_hex}\nCELL_DEFAULT_BACKGROUND_ALPHA = {ca}\nCELL_DEFAULT_BORDER = {mborder_hex}\nCELL_DEFAULT_BORDER_ALPHA = 52\nCELL_DEFAULT_IMAGE_ALPHA = 240\nCELL_DEFAULT_IMAGE_RECOLOUR_ALPHA = 0\nCELL_DEFAULT_TEXT_ALPHA = 0\nCELL_FOCUS_BACKGROUND = {focus_hex}\nCELL_FOCUS_BACKGROUND_ALPHA = {fa}\nCELL_FOCUS_BORDER = {border_hex}\nCELL_FOCUS_BORDER_ALPHA = 235\nCELL_FOCUS_IMAGE_ALPHA = 255\nCELL_FOCUS_IMAGE_RECOLOUR_ALPHA = 0\nCELL_FOCUS_TEXT_ALPHA = 0\nCURRENT_ITEM_LABEL_WIDTH = 210\nCURRENT_ITEM_LABEL_HEIGHT = 28\nCURRENT_ITEM_LABEL_RADIUS = {rl}\nCURRENT_ITEM_LABEL_BACKGROUND = {base_hex}\nCURRENT_ITEM_LABEL_BACKGROUND_ALPHA = {lbl_alpha}\nCURRENT_ITEM_LABEL_TEXT_ALPHA = {lbl_txt_alpha}\nCURRENT_ITEM_LABEL_BORDER_ALPHA = {lbl_brd_alpha}\nCURRENT_ITEM_LABEL_OFFSET_Y = -58\n"),
+        HomeLayout::SideRail => format!("[background]\nBACKGROUND_ALPHA = 0\nBACKGROUND_GRADIENT_DIRECTION = 0\n\n[header]\nHEADER_BACKGROUND_ALPHA = 0\nHEADER_TEXT_ALPHA = 0\n\n[footer]\nFOOTER_HEIGHT = 36\nFOOTER_BACKGROUND_ALPHA = 0\nFOOTER_TEXT_ALPHA = 240\n\n[grid]\nNAVIGATION_TYPE = 2\nLOCATION_X = 14\nLOCATION_Y = 52\nCOLUMN_COUNT = 1\nROW_COUNT = 5\nCOLUMN_WIDTH = 74\nROW_HEIGHT = 74\nCELL_WIDTH = 64\nCELL_HEIGHT = 64\nCELL_RADIUS = {r}\nCELL_BORDER_WIDTH = 2\nCELL_SHADOW_WIDTH = 0\nCELL_SHADOW_X_OFFSET = 0\nCELL_SHADOW_Y_OFFSET = 0\nCELL_IMAGE_PADDING_TOP = 0\nCELL_DEFAULT_BACKGROUND = {base_hex}\nCELL_DEFAULT_BACKGROUND_ALPHA = {ca}\nCELL_DEFAULT_BORDER = {mborder_hex}\nCELL_DEFAULT_BORDER_ALPHA = 48\nCELL_DEFAULT_IMAGE_ALPHA = 235\nCELL_DEFAULT_IMAGE_RECOLOUR_ALPHA = 0\nCELL_DEFAULT_TEXT_ALPHA = 0\nCELL_FOCUS_BACKGROUND = {focus_hex}\nCELL_FOCUS_BACKGROUND_ALPHA = {fa}\nCELL_FOCUS_BORDER = {border_hex}\nCELL_FOCUS_BORDER_ALPHA = 235\nCELL_FOCUS_IMAGE_ALPHA = 255\nCELL_FOCUS_IMAGE_RECOLOUR_ALPHA = 0\nCELL_FOCUS_TEXT_ALPHA = 0\nCURRENT_ITEM_LABEL_WIDTH = 190\nCURRENT_ITEM_LABEL_HEIGHT = 28\nCURRENT_ITEM_LABEL_RADIUS = {rl}\nCURRENT_ITEM_LABEL_BACKGROUND = {base_hex}\nCURRENT_ITEM_LABEL_BACKGROUND_ALPHA = {lbl_alpha}\nCURRENT_ITEM_LABEL_TEXT_ALPHA = {lbl_txt_alpha}\nCURRENT_ITEM_LABEL_BORDER_ALPHA = {lbl_brd_alpha}\nCURRENT_ITEM_LABEL_OFFSET_Y = -50\n"),
+        HomeLayout::MinimalList => format!("[background]\nBACKGROUND_ALPHA = 0\nBACKGROUND_GRADIENT_DIRECTION = 0\n\n[header]\nHEADER_BACKGROUND_ALPHA = 0\nHEADER_TEXT_ALPHA = 0\n\n[footer]\nFOOTER_HEIGHT = 36\nFOOTER_BACKGROUND_ALPHA = 0\nFOOTER_TEXT_ALPHA = 240\n\n[grid]\nCOLUMN_COUNT = 0\nROW_COUNT = 0\n\n[list]\nLIST_DEFAULT_BACKGROUND = {base_hex}\nLIST_DEFAULT_BACKGROUND_ALPHA = {la}\nLIST_FOCUS_BACKGROUND = {focus_hex}\nLIST_FOCUS_BACKGROUND_ALPHA = {fa}\nLIST_FOCUS_INDICATOR = {border_hex}\nLIST_FOCUS_INDICATOR_ALPHA = 255\nLIST_DEFAULT_TEXT = {text_hex}\nLIST_FOCUS_TEXT = {text_hex}\n\n[misc]\nCONTENT_ITEM_COUNT = 8\nCONTENT_WIDTH = 270\nCONTENT_PADDING_LEFT = 14\nCONTENT_PADDING_TOP = 16\n"),
+    };
+    fs::write(theme_dir.join("640x480/scheme/muxlaunch.ini"), launch_ini)?;
+    let explore_ini = match s.games_layout {
+        GamesLayout::Grid3x2 => format!("[background]\nBACKGROUND_ALPHA = 0\n\n[grid]\nNAVIGATION_TYPE = 2\nLOCATION_X = 20\nLOCATION_Y = 50\nCOLUMN_COUNT = 3\nROW_COUNT = 2\nCOLUMN_WIDTH = 200\nROW_HEIGHT = 172\nCELL_WIDTH = 182\nCELL_HEIGHT = 158\nCELL_RADIUS = {r}\nCELL_BORDER_WIDTH = 2\nCELL_SHADOW_WIDTH = 0\nCELL_SHADOW_X_OFFSET = 0\nCELL_SHADOW_Y_OFFSET = 0\nCELL_IMAGE_PADDING_TOP = 0\nCELL_DEFAULT_BACKGROUND = {base_hex}\nCELL_DEFAULT_BACKGROUND_ALPHA = {ca}\nCELL_DEFAULT_BORDER = {mborder_hex}\nCELL_DEFAULT_BORDER_ALPHA = 48\nCELL_DEFAULT_IMAGE_ALPHA = 245\nCELL_DEFAULT_IMAGE_RECOLOUR_ALPHA = 0\nCELL_DEFAULT_TEXT_ALPHA = {grid_txt_alpha}\nCELL_FOCUS_BACKGROUND = {focus_hex}\nCELL_FOCUS_BACKGROUND_ALPHA = {fa}\nCELL_FOCUS_BORDER = {border_hex}\nCELL_FOCUS_BORDER_ALPHA = 235\nCELL_FOCUS_IMAGE_ALPHA = 255\nCELL_FOCUS_IMAGE_RECOLOUR_ALPHA = 0\nCELL_FOCUS_TEXT_ALPHA = {grid_txt_alpha}\nCURRENT_ITEM_LABEL_WIDTH = 260\nCURRENT_ITEM_LABEL_HEIGHT = 28\nCURRENT_ITEM_LABEL_RADIUS = {rl}\nCURRENT_ITEM_LABEL_BACKGROUND = {base_hex}\nCURRENT_ITEM_LABEL_BACKGROUND_ALPHA = {lbl_alpha}\nCURRENT_ITEM_LABEL_TEXT_ALPHA = {lbl_txt_alpha}\nCURRENT_ITEM_LABEL_OFFSET_Y = -44\n\n[image_list]\nIMAGE_LIST_PAD_LEFT = 352\n\n[misc]\nCONTENT_WIDTH = 640\n"),
+        GamesLayout::Grid4x2 => format!("[background]\nBACKGROUND_ALPHA = 0\n\n[grid]\nNAVIGATION_TYPE = 2\nLOCATION_X = 16\nLOCATION_Y = 62\nCOLUMN_COUNT = 4\nROW_COUNT = 2\nCOLUMN_WIDTH = 152\nROW_HEIGHT = 156\nCELL_WIDTH = 138\nCELL_HEIGHT = 138\nCELL_RADIUS = {r}\nCELL_BORDER_WIDTH = 2\nCELL_SHADOW_WIDTH = 0\nCELL_SHADOW_X_OFFSET = 0\nCELL_SHADOW_Y_OFFSET = 0\nCELL_IMAGE_PADDING_TOP = 0\nCELL_DEFAULT_BACKGROUND = {base_hex}\nCELL_DEFAULT_BACKGROUND_ALPHA = {ca}\nCELL_DEFAULT_BORDER = {mborder_hex}\nCELL_DEFAULT_BORDER_ALPHA = 48\nCELL_DEFAULT_IMAGE_ALPHA = 245\nCELL_DEFAULT_IMAGE_RECOLOUR_ALPHA = 0\nCELL_DEFAULT_TEXT_ALPHA = {grid_txt_alpha}\nCELL_FOCUS_BACKGROUND = {focus_hex}\nCELL_FOCUS_BACKGROUND_ALPHA = {fa}\nCELL_FOCUS_BORDER = {border_hex}\nCELL_FOCUS_BORDER_ALPHA = 235\nCELL_FOCUS_IMAGE_ALPHA = 255\nCELL_FOCUS_IMAGE_RECOLOUR_ALPHA = 0\nCELL_FOCUS_TEXT_ALPHA = {grid_txt_alpha}\nCURRENT_ITEM_LABEL_WIDTH = 260\nCURRENT_ITEM_LABEL_HEIGHT = 28\nCURRENT_ITEM_LABEL_RADIUS = {rl}\nCURRENT_ITEM_LABEL_BACKGROUND = {base_hex}\nCURRENT_ITEM_LABEL_BACKGROUND_ALPHA = {lbl_alpha}\nCURRENT_ITEM_LABEL_TEXT_ALPHA = {lbl_txt_alpha}\nCURRENT_ITEM_LABEL_OFFSET_Y = -44\n\n[image_list]\nIMAGE_LIST_PAD_LEFT = 352\n\n[misc]\nCONTENT_WIDTH = 640\n"),
+        GamesLayout::List => format!("[background]\nBACKGROUND_ALPHA = 0\n\n[grid]\nCOLUMN_COUNT = 0\nROW_COUNT = 0\n\n[list]\nLIST_DEFAULT_BACKGROUND = {base_hex}\nLIST_DEFAULT_BACKGROUND_ALPHA = {la}\nLIST_FOCUS_BACKGROUND = {focus_hex}\nLIST_FOCUS_BACKGROUND_ALPHA = {fa}\nLIST_FOCUS_INDICATOR = {border_hex}\nLIST_FOCUS_INDICATOR_ALPHA = 255\n[image_list]\nIMAGE_LIST_PAD_LEFT = 352\n\n[misc]\nCONTENT_WIDTH = 348\n"),
+    };
+    fs::write(theme_dir.join("640x480/scheme/muxplore.ini"), explore_ini)?;
+    Ok(())
+}
+
+fn build_ffmpeg_filter(s: &AppSettings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match s.fit {
+        FitMode::Cover => parts.push("scale=640:480:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=640:480".to_string()),
+        FitMode::Fit => parts.push("scale=640:480:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2:black".to_string()),
+        FitMode::Stretch => parts.push("scale=640:480:flags=fast_bilinear".to_string()),
+    }
+    if (s.brightness - 1.0).abs() > 0.01 { parts.push(format!("eq=brightness={:.3}", (s.brightness - 1.0) * 0.55)); }
+    if s.shade != ShadeLevel::Off { parts.push(format!("drawbox=x=0:y=428:w=640:h=52:color=black@{:.2}:t=fill", s.shade.alpha())); }
+    if (s.speed - 1.0).abs() > 0.01 { parts.push(format!("setpts={:.4}*PTS", 1.0 / s.speed)); }
+    parts.join(",")
+}
+
+fn run_ffmpeg_encode(item: &VideoItem, s: &AppSettings, vf: &str, cap_30fps: bool, codec_args: &[&str], out_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-nostdin", "-loglevel", "error", "-threads", "4"]);
+    if s.start_sec > 0 { cmd.args(["-ss", &s.start_sec.to_string()]); }
+    cmd.arg("-i").arg(&item.path);
+    if s.length_sec > 0 { cmd.args(["-t", &s.length_sec.to_string()]); }
+    cmd.args(["-threads", "4"]);
+    if !vf.is_empty() {
+        cmd.args(["-vf", vf, "-pix_fmt", "yuv420p"]);
+        if cap_30fps { cmd.args(["-r", "30"]); }
+    }
+    cmd.arg("-an").args(codec_args).args(["-movflags", "+faststart"]).arg(out_path);
+    match cmd.output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("unknown error").chars().take(70).collect()),
+        Err(e) => Err(format!("spawn: {}", e)),
+    }
+}
+
+fn encode_and_apply(item: VideoItem, s: AppSettings, pal: ThemePalette, app_dir: PathBuf, cache_dir: PathBuf, tx: mpsc::Sender<WorkerMsg>) {
+    let theme_dir = match ensure_livewall_base_theme(&app_dir, false) {
+        Ok(d) => d, Err(e) => { let _ = tx.send(WorkerMsg::ApplyDone { ok: false, msg: format!("Base theme error: {}", e), video_name: item.name }); return; }
+    };
+    let img_dir = theme_dir.join("640x480/image"); let wall_dir = img_dir.join("wall");
+    let _ = fs::create_dir_all(&wall_dir); let _ = fs::create_dir_all(&cache_dir);
+    let key = cache_key(&item, &s);
+    let cached_mp4 = cache_dir.join(format!("{}.mp4", key)); let cached_png = cache_dir.join(format!("{}.png", key));
+    if !cached_mp4.exists() {
+        let tmp_mp4 = cache_dir.join(format!("{}.tmp.mp4", key));
+        let no_fx = s.start_sec == 0 && s.length_sec == 0 && s.fit == FitMode::Cover && (s.brightness - 1.0).abs() < 0.01 && (s.speed - 1.0).abs() < 0.01 && s.shade == ShadeLevel::Off;
+        let meta = probe_video(&item.path);
+        let cap_30fps = meta.fps > 31.0;
+        let (mut ok_enc, mut last_err) = (false, String::new());
+        if no_fx && meta.width == 640 && meta.height == 480 {
+            let _ = tx.send(WorkerMsg::ApplyProgress("Fast copy (640x480)...".into()));
+            if run_ffmpeg_encode(&item, &s, "", false, &["-c:v", "copy"], &tmp_mp4).is_ok() { ok_enc = true; }
+        }
+        if !ok_enc {
+            let vf = build_ffmpeg_filter(&s);
+            let _ = tx.send(WorkerMsg::ApplyProgress(format!("Encoding {}...", item.name)));
+            match run_ffmpeg_encode(&item, &s, &vf, cap_30fps, &["-c:v", "mpeg4", "-q:v", s.quality.mpeg4_q(), "-mbd", "0", "-vtag", "mp4v"], &tmp_mp4) {
+                Ok(()) => ok_enc = true,
+                Err(e) => last_err = e,
+            }
+        }
+        if ok_enc { let _ = fs::rename(&tmp_mp4, &cached_mp4); } else { let _ = fs::remove_file(&tmp_mp4); let _ = tx.send(WorkerMsg::ApplyDone { ok: false, msg: format!("Encode failed: {}", last_err), video_name: item.name }); return; }
+    } else { let _ = tx.send(WorkerMsg::ApplyProgress("Using cached clip...".into())); }
+    if !cached_png.exists() { let _ = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-ss", "0.5", "-i"]).arg(&cached_mp4).args(["-frames:v", "1"]).arg(&cached_png).status(); }
+    let copy_at = |src: &Path, dst: &Path| -> std::io::Result<()> { let tmp = dst.with_extension("tmp_livewall"); fs::copy(src, &tmp)?; fs::rename(&tmp, dst)?; Ok(()) };
+    if s.target_bg { if let Err(e) = copy_at(&cached_mp4, &img_dir.join("background.mp4")) { let _ = tx.send(WorkerMsg::ApplyDone { ok: false, msg: format!("background.mp4: {}", e), video_name: item.name }); return; } let _ = copy_at(&cached_mp4, &wall_dir.join("muxlaunch.mp4")); }
+    if s.target_screensaver { let _ = copy_at(&cached_mp4, &img_dir.join("screensaver.mp4")); }
+    if false { let _ = copy_at(&cached_png, &wall_dir.join("default.png")); let _ = copy_at(&cached_png, &img_dir.join("bootlogo.png")); }
+    if cached_png.exists() { let _ = copy_at(&cached_png, &theme_dir.join("640x480/preview.png")); }
+    if let Err(e) = write_livewall_inis(&theme_dir, &s, pal) { let _ = tx.send(WorkerMsg::ApplyDone { ok: false, msg: format!("INI error: {}", e), video_name: item.name }); return; }
+    let _ = Command::new("sync").status();
+    let _ = tx.send(WorkerMsg::ApplyDone { ok: true, msg: "Saved. Select 'LiveWall' in Theme Picker.".into(), video_name: item.name });
+}
+
+fn url_to_qr_image(url: &str) -> Option<ColorImage> {
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let w_mod = code.width();
+    let q = 4usize;
+    let w = w_mod + q * 2;
+    let mut rgba = vec![255u8; w * w * 4];
+    for y in 0..w_mod {
+        for x in 0..w_mod {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let idx = ((y + q) * w + (x + q)) * 4;
+                rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
+            }
+        }
+    }
+    Some(ColorImage::from_rgba_unmultiplied([w, w], &rgba))
+}
+
+fn qr_lines_to_image(raw_lines: &[String]) -> Option<ColorImage> {
+    let cleaned: Vec<String> = raw_lines.iter()
+        .map(|l| l.trim_end_matches(|c| c == '\r' || c == '\n' || c == ' ' || c == '\t').to_string())
+        .filter(|l| l.chars().any(|c| matches!(c, '\u{2588}' | '\u{2580}' | '\u{2584}')))
+        .collect();
+    if cleaned.len() < 15 { return None; }
+
+    let min_indent = cleaned.iter()
+        .map(|l| l.chars().take_while(|&c| c == ' ' || c == '\t').count())
+        .min()
+        .unwrap_or(0);
+    let lines: Vec<String> = cleaned.iter()
+        .map(|l| l.chars().skip(min_indent).collect::<String>())
+        .collect();
+    let max_cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    if max_cols < 15 { return None; }
+
+    let has_half = lines.iter().any(|l| l.chars().any(|c| c == '\u{2580}' || c == '\u{2584}'));
+
+    let (cw, ch, dark): (usize, usize, Vec<bool>) = if !has_half {
+        // DepotDownloader 3.4.0 format: full-block '█' = BLACK, ' ' = WHITE, 2 chars wide per 1 module
+        let mod_w = (max_cols + 1) / 2;
+        let mod_h = lines.len();
+        let mut grid = vec![false; mod_w * mod_h];
+        for (ry, line) in lines.iter().enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            for mx in 0..mod_w {
+                let c0 = chars.get(mx * 2).copied().unwrap_or(' ');
+                let c1 = chars.get(mx * 2 + 1).copied().unwrap_or(' ');
+                grid[ry * mod_w + mx] = (c0 == '\u{2588}') || (c1 == '\u{2588}');
+            }
+        }
+        (mod_w, mod_h, grid)
+    } else {
+        // Fallback half-block format ('▀'/'▄'/'█')
+        let raw_w = max_cols;
+        let raw_h = lines.len() * 2;
+        let mut grid = vec![false; raw_w * raw_h];
+        for (ry, line) in lines.iter().enumerate() {
+            for (rx, ch) in line.chars().enumerate() {
+                let (td, bd) = match ch {
+                    '\u{2588}' => (true, true),
+                    '\u{2580}' => (true, false),
+                    '\u{2584}' => (false, true),
+                    _ => (false, false),
+                };
+                grid[(ry * 2) * raw_w + rx] = td;
+                grid[(ry * 2 + 1) * raw_w + rx] = bd;
+            }
+        }
+        (raw_w, raw_h, grid)
+    };
+
+    // Tight crop to dark modules + clean 4-module pure white quiet zone
+    let (mut x0, mut y0, mut x1, mut y1) = (cw, ch, 0usize, 0usize);
+    for y in 0..ch {
+        for x in 0..cw {
+            if dark[y * cw + x] {
+                if x < x0 { x0 = x; }
+                if y < y0 { y0 = y; }
+                if x + 1 > x1 { x1 = x + 1; }
+                if y + 1 > y1 { y1 = y + 1; }
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { return None; }
+    let (mw, mh) = (x1 - x0, y1 - y0);
+    let q = 4usize;
+    let (w, h) = (mw + q * 2, mh + q * 2);
+    let mut rgba = vec![255u8; w * h * 4];
+    for y in 0..mh {
+        for x in 0..mw {
+            if dark[(y0 + y) * cw + (x0 + x)] {
+                let idx = ((y + q) * w + (x + q)) * 4;
+                rgba[idx] = 0; rgba[idx + 1] = 0; rgba[idx + 2] = 0; rgba[idx + 3] = 255;
+            }
+        }
+    }
+    Some(ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+}
+
+fn find_largest_video(dir: &Path) -> Option<PathBuf> {
+    let (mut best, mut stack): (Option<(u64, PathBuf)>, Vec<PathBuf>) = (None, vec![dir.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { stack.push(p); } else if p.is_file() && is_video_file(&p) { let sz = e.metadata().map(|m| m.len()).unwrap_or(0); if best.as_ref().map(|(b, _)| sz > *b).unwrap_or(true) { best = Some((sz, p)); } } } }
+    }
+    best.map(|(_, p)| p)
+}
+fn safe_title_stem(title: &str) -> String {
+    let s: String = title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let (mut out, mut pu) = (String::new(), false);
+    for ch in s.trim_matches('_').chars() { if ch == '_' { if !pu { out.push('_'); pu = true; } } else { out.push(ch); pu = false; } if out.len() >= 34 { break; } }
+    if out.is_empty() { "wallpaper".into() } else { out }
+}
+fn strip_ansi(s: &str) -> String { let mut out = String::with_capacity(s.len()); let mut cs = s.chars(); while let Some(c) = cs.next() { if c == '\x1b' { for nc in cs.by_ref() { if nc.is_ascii_alphabetic() { break; } } } else { out.push(c); } } out }
+fn extract_percent(line: &str) -> Option<String> { let idx = line.find('%')?; let st = line[..idx].rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map(|i| i + 1).unwrap_or(0); let n = &line[st..idx]; if !n.is_empty() && n.chars().next().unwrap().is_ascii_digit() { Some(format!("{}%", n)) } else { None } }
+fn hex_val(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } }
+fn url_decode(s: &str) -> String {
+    let (bs, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < bs.len() { if bs[i] == b'%' && i + 2 < bs.len() { if let (Some(h), Some(l)) = (hex_val(bs[i+1]), hex_val(bs[i+2])) { out.push((h << 4) | l); i += 3; continue; } } else if bs[i] == b'+' { out.push(b' '); i += 1; continue; } out.push(bs[i]); i += 1; }
+    String::from_utf8_lossy(&out).to_string()
+}
+fn sanitize_filename(raw: &str) -> Option<String> {
+    let base = Path::new(&url_decode(raw)).file_name()?.to_string_lossy().to_string();
+    let clean: String = base.chars().filter(|c| !matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+    let clean = clean.trim().to_string(); if clean.is_empty() || !is_video_file(Path::new(&clean)) { None } else { Some(clean) }
+}
+fn extract_query_param(target: &str, key: &str) -> Option<String> {
+    let (_, q) = target.split_once('?')?;
+    for pair in q.split('&') { if let Some((k, v)) = pair.split_once('=') { if k == key { return Some(v.to_string()); } } } None
+}
+const UPLOAD_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiveWall Uploader</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0b0f0e;color:#edf1ee;display:flex;justify-content:center;padding:24px}.card{width:100%;max-width:560px;background:#131b18;border:1px solid #2b3c35;border-radius:16px;padding:24px}#drop{border:2px dashed #3d574b;border-radius:12px;padding:34px 16px;text-align:center;cursor:pointer}input{display:none}button{background:#3a1d1f;color:#edf1ee;border:1px solid #7d3f44;border-radius:8px;padding:4px 10px;cursor:pointer}#prog{margin-top:14px;color:#a9d6c0;min-height:20px}ul{list-style:none;padding:0;margin:18px 0 0}li{display:flex;justify-content:space-between;align-items:center;padding:10px;background:#0e1412;border:1px solid #23302b;border-radius:10px;margin-bottom:8px}</style></head><body><div class="card"><h2>LiveWall Uploader</h2><p>Drop MP4, WEBM, MOV, or MKV videos.</p><div id="drop">Click or drag &amp; drop videos<input id="file" type="file" multiple accept=".mp4,.webm,.mov,.mkv,.m4v"></div><div id="prog"></div><ul id="list"></ul></div><script>const drop=document.getElementById('drop'),fi=document.getElementById('file'),prog=document.getElementById('prog'),list=document.getElementById('list');drop.onclick=()=>fi.click();drop.ondragover=e=>{e.preventDefault()};drop.ondrop=e=>{e.preventDefault();up(e.dataTransfer.files)};fi.onchange=()=>up(fi.files);async function rf(){const items=await(await fetch('/list')).json();list.innerHTML=items.map(x=>`<li><span>${x.name} (${(x.size/1048576).toFixed(1)} MB)</span><button onclick="dl('${encodeURIComponent(x.name)}')">Del</button></li>`).join('')||'<li>No videos</li>'}async function dl(n){await fetch('/delete?name='+n,{method:'DELETE'});rf()}function one(f){return new Promise(r=>{const x=new XMLHttpRequest();x.open('PUT','/upload?name='+encodeURIComponent(f.name));x.upload.onprogress=e=>{if(e.lengthComputable)prog.textContent=f.name+': '+Math.round(e.loaded*100/e.total)+'%'};x.onload=()=>{prog.textContent='Done: '+f.name;r()};x.send(f)})}async function up(fs){for(const f of fs)await one(f);rf()}rf();</script></body></html>"#;
+fn send_http(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let hdr = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, ctype, body.len());
+    let _ = stream.write_all(hdr.as_bytes()); let _ = stream.write_all(body); let _ = stream.flush();
+}
+fn handle_http_client(mut stream: TcpStream, videos_dir: PathBuf, tx: mpsc::Sender<WorkerMsg>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let Ok(cl) = stream.try_clone() else { return; }; let mut rd = BufReader::new(cl); let mut first = String::new();
+    if rd.read_line(&mut first).unwrap_or(0) == 0 { return; }
+    let parts: Vec<&str> = first.trim().split_whitespace().collect(); if parts.len() < 2 { return; }
+    let (method, target, mut clen) = (parts[0], parts[1], 0u64);
+    loop { let mut l = String::new(); if rd.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" || l == "\n" { break; } if let Some((k, v)) = l.split_once(':') { if k.trim().eq_ignore_ascii_case("content-length") { clen = v.trim().parse().unwrap_or(0); } } }
+    if method == "GET" && target == "/" { send_http(&mut stream, "200 OK", "text/html; charset=utf-8", UPLOAD_HTML.as_bytes()); }
+    else if method == "GET" && target == "/list" { let items: Vec<serde_json::Value> = scan_videos(&videos_dir).into_iter().map(|v| serde_json::json!({ "name": v.name, "size": v.size_bytes })).collect(); send_http(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&items).unwrap_or_default()); }
+    else if method == "DELETE" && target.starts_with("/delete") { if let Some(s) = extract_query_param(target, "name").and_then(|n| sanitize_filename(&n)) { let _ = fs::remove_file(videos_dir.join(s)); let _ = tx.send(WorkerMsg::RefreshNeeded); send_http(&mut stream, "200 OK", "text/plain", b"deleted"); } else { send_http(&mut stream, "400 Bad Request", "text/plain", b"bad"); } }
+    else if method == "PUT" && target.starts_with("/upload") {
+        let Some(safe) = extract_query_param(target, "name").and_then(|n| sanitize_filename(&n)) else { send_http(&mut stream, "400 Bad Request", "text/plain", b"bad ext"); return; };
+        let _ = fs::create_dir_all(&videos_dir); let (dst, tmp) = (videos_dir.join(&safe), videos_dir.join(format!("{}.part", safe)));
+        let Ok(mut f) = fs::File::create(&tmp) else { send_http(&mut stream, "500 Internal Server Error", "text/plain", b"err"); return; };
+        let (mut rem, mut buf) = (clen, vec![0u8; 65536]);
+        while rem > 0 { let w = (rem as usize).min(buf.len()); match rd.read(&mut buf[..w]) { Ok(0) => break, Ok(n) => { if f.write_all(&buf[..n]).is_err() { let _ = fs::remove_file(&tmp); send_http(&mut stream, "500 Internal Server Error", "text/plain", b"full"); return; } rem -= n as u64; } Err(_) => { let _ = fs::remove_file(&tmp); send_http(&mut stream, "500 Internal Server Error", "text/plain", b"err"); return; } } }
+        let _ = f.flush(); drop(f); let _ = fs::rename(&tmp, &dst); let _ = tx.send(WorkerMsg::RefreshNeeded); send_http(&mut stream, "200 OK", "text/plain", b"ok");
+    } else { send_http(&mut stream, "404 Not Found", "text/plain", b"404"); }
+}
+struct LiveWallApp {
+    app_dir: PathBuf, videos_dir: PathBuf, thumbs_dir: PathBuf, cache_dir: PathBuf, data_dir: PathBuf,
+    state_path: PathBuf, settings_path: PathBuf, steam_user_path: PathBuf,
+    videos: Vec<VideoItem>, selected_video: usize, tab: Tab, meta_cache: HashMap<PathBuf, VideoMeta>,
+    preview_path: Option<PathBuf>, preview_tex: Vec<TextureHandle>, preview_idx: usize, last_frame_at: Instant,
+    auto_palette: ThemePalette, settings: AppSettings, show_guide: bool, busy: bool, status: String, active: ActiveState,
+    confirm_delete: bool, confirm_reset: bool, upload_running: Arc<AtomicBool>, upload_ip: String,
+    steam_user: Option<String>, ws_query: String, ws_page: u32, ws_loading: bool, steam_user_input: String, ws_selected: usize, ws_subpage: usize, ws_detail_open: bool, ws_auto_shrink: bool, ws_items: Vec<WorkshopItem>,
+    ws_thumbs: HashMap<String, TextureHandle>, ws_thumb_started: HashSet<String>, ws_mode_subs: bool, ws_show_filters: bool, ws_sort: String, ws_res_filter: String, ws_max_mb: u64, ws_tags: HashSet<String>, web_qr_mode: bool, dl_active: Option<WorkshopItem>, dl_queue: VecDeque<WorkshopItem>, dl_pct: f32, dl_stage: String, dl_history: Vec<DlHistoryItem>, dl_cancel: Arc<AtomicBool>,
+    qr_active: bool, qr_tex: Option<TextureHandle>, qr_child: Arc<Mutex<Option<Child>>>,
+    tx: mpsc::Sender<WorkerMsg>, rx: mpsc::Receiver<WorkerMsg>, loading_preview: Arc<Mutex<Option<PathBuf>>>,
+}
+impl LiveWallApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(11, 14, 20);
+        visuals.window_fill = Color32::from_rgb(20, 25, 35);
+        visuals.extreme_bg_color = Color32::from_rgb(13, 17, 24);
+        visuals.faint_bg_color = Color32::from_rgb(18, 22, 31);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 25, 35);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(35, 43, 58));
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(232, 236, 244));
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 30, 42);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(38, 47, 64));
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(218, 225, 238));
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 41, 58);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(80, 141, 248));
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(244, 247, 252));
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(56, 108, 206);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(104, 160, 255));
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.active.corner_radius = CornerRadius::same(6);
+        visuals.selection.bg_fill = Color32::from_rgb(52, 104, 202);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(112, 166, 255));
+        cc.egui_ctx.set_visuals(visuals);
+        let app_dir = detect_app_dir();
+        let (videos_dir, thumbs_dir, cache_dir, data_dir) = (app_dir.join("videos"), app_dir.join("thumbs"), app_dir.join("cache"), app_dir.join("data"));
+        let (state_path, settings_path, steam_user_path) = (data_dir.join("state.json"), data_dir.join("settings.json"), data_dir.join("steam_user.txt"));
+        for d in [&videos_dir, &thumbs_dir, &cache_dir, &data_dir] { let _ = fs::create_dir_all(d); }
+        let status = match ensure_livewall_base_theme(&app_dir, false) { Ok(_) => "Select 'LiveWall' once in Theme Picker.".into(), Err(e) => format!("Theme err: {}", e) };
+        let active: ActiveState = fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let settings: AppSettings = fs::read_to_string(&settings_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let steam_user = fs::read_to_string(&steam_user_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let videos = scan_videos(&videos_dir); let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            app_dir, videos_dir, thumbs_dir, cache_dir, data_dir, state_path, settings_path, steam_user_path,
+            videos, selected_video: 0, tab: Tab::Video, meta_cache: HashMap::new(), preview_path: None, preview_tex: Vec::new(), preview_idx: 0, last_frame_at: Instant::now(),
+            auto_palette: ThemePalette::neutral(), settings, show_guide: true, busy: false, status, active, confirm_delete: false, confirm_reset: false,
+            upload_running: Arc::new(AtomicBool::new(false)), upload_ip: detect_local_ip(), steam_user: steam_user.clone(), ws_query: String::new(), ws_page: 1, ws_loading: false, steam_user_input: steam_user.clone().unwrap_or_default(), ws_selected: 0, ws_subpage: 0, ws_detail_open: false, ws_auto_shrink: true,
+            ws_items: Vec::new(), ws_thumbs: HashMap::new(), ws_thumb_started: HashSet::new(), ws_mode_subs: false, ws_show_filters: false, ws_sort: "trend".into(), ws_res_filter: String::new(), ws_max_mb: 0, ws_tags: HashSet::new(), web_qr_mode: false, dl_active: None, dl_queue: VecDeque::new(), dl_pct: 0.0, dl_stage: String::new(), dl_history: Vec::new(), dl_cancel: Arc::new(AtomicBool::new(false)), qr_active: false, qr_tex: None, qr_child: Arc::new(Mutex::new(None)),
+            tx, rx, loading_preview: Arc::new(Mutex::new(None)),
+        };
+        app.request_selected_preview(); app
+    }
+    fn save_settings(&self) { if let Ok(j) = serde_json::to_string_pretty(&self.settings) { let _ = fs::write(&self.settings_path, j); } }
+    fn effective_palette(&self) -> ThemePalette { ThemePalette::from_preset(self.settings.palette, self.auto_palette) }
+    fn refresh_videos(&mut self) {
+        let pv = self.videos.get(self.selected_video).map(|v| v.name.clone()); self.videos = scan_videos(&self.videos_dir);
+        if let Some(n) = pv { self.selected_video = self.videos.iter().position(|v| v.name == n).unwrap_or(0); }
+        self.confirm_delete = false; self.request_selected_preview();
+    }
+    fn request_selected_preview(&mut self) {
+        let Some(item) = self.videos.get(self.selected_video).cloned() else { self.preview_path = None; self.preview_tex.clear(); return; };
+        if self.preview_path.as_ref() == Some(&item.path) { return; }
+        self.preview_path = Some(item.path.clone()); self.preview_tex.clear(); self.preview_idx = 0;
+        *self.loading_preview.lock().unwrap() = Some(item.path.clone());
+        let (tx, lp, tdir, need_meta) = (self.tx.clone(), Arc::clone(&self.loading_preview), self.thumbs_dir.clone(), !self.meta_cache.contains_key(&item.path));
+        thread::spawn(move || {
+            if let Some(img) = load_or_make_thumb(&item, &tdir) { if lp.lock().unwrap().as_ref() != Some(&item.path) { return; } let ap = compute_auto_palette(&img); let _ = tx.send(WorkerMsg::PreviewFirst { path: item.path.clone(), img, auto_pal: ap }); }
+            if need_meta && lp.lock().unwrap().as_ref() == Some(&item.path) { let _ = tx.send(WorkerMsg::MetaLoaded { path: item.path.clone(), meta: probe_video(&item.path) }); }
+            if lp.lock().unwrap().as_ref() == Some(&item.path) { let fs_v = load_or_make_anim(&item, &tdir); if !fs_v.is_empty() && lp.lock().unwrap().as_ref() == Some(&item.path) { let _ = tx.send(WorkerMsg::PreviewAnim { path: item.path, frames: fs_v }); } }
+        });
+    }
+    fn start_ws_search(&mut self, page: u32) {
+        if self.ws_loading { return; }
+        self.ws_loading = true; self.ws_mode_subs = false; self.ws_page = page.max(1);
+        let (q, helper, tx, pg) = (self.ws_query.trim().to_string(), self.app_dir.join("tools/workshop_helper.py"), self.tx.clone(), self.ws_page);
+        let (srt, rf, mb) = (self.ws_sort.clone(), self.ws_res_filter.clone(), self.ws_max_mb.to_string());
+        let tgs: String = self.ws_tags.iter().cloned().collect::<Vec<_>>().join(",");
+        self.status = if q.is_empty() { format!("Loading Workshop (p{})...", pg) } else { format!("Searching '{}'...", q) };
+        thread::spawn(move || {
+            match Command::new("python3").arg(&helper).args(["search", &q, &pg.to_string(), &srt, &rf, &mb, &tgs]).output() {
+                Ok(o) => {
+                    if let Ok(items) = serde_json::from_str::<Vec<WorkshopItem>>(&String::from_utf8_lossy(&o.stdout)) {
+                        let err = if items.is_empty() && !o.status.success() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { String::new() };
+                        let _ = tx.send(WorkerMsg::WsResults { ok: o.status.success() || !items.is_empty(), items, err, page: pg });
+                    } else { let _ = tx.send(WorkerMsg::WsResults { ok: false, items: vec![], err: "Parse error".into(), page: pg }); }
+                }
+                Err(e) => { let _ = tx.send(WorkerMsg::WsResults { ok: false, items: vec![], err: format!("{}", e), page: pg }); }
+            }
+        });
+    }
+    fn fetch_visible_ws_thumbs(&mut self, items: &[WorkshopItem]) {
+        let mut todo: Vec<(String, String, String)> = Vec::new();
+        let mut ready_from_disk: Vec<(String, PathBuf)> = Vec::new();
+        for it in items {
+            if it.thumb.is_empty() || self.ws_thumbs.contains_key(&it.id) || self.ws_thumb_started.contains(&it.id) {
+                continue;
+            }
+            self.ws_thumb_started.insert(it.id.clone());
+            let out_p = self.thumbs_dir.join(format!("ws_{}.jpg", it.id));
+            if out_p.is_file() {
+                ready_from_disk.push((it.id.clone(), out_p));
+            } else {
+                todo.push((it.id.clone(), it.thumb.clone(), out_p.to_string_lossy().to_string()));
+            }
+        }
+        if !ready_from_disk.is_empty() {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                for (id, op) in ready_from_disk {
+                    if let Some(img) = decode_image_file(&op) { let _ = tx.send(WorkerMsg::WsThumb { id, img }); }
+                }
+            });
+        }
+        if !todo.is_empty() {
+            let helper = self.app_dir.join("tools/workshop_helper.py");
+            let tdir = self.thumbs_dir.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let payload = serde_json::to_string(&todo).unwrap_or_else(|_| "[]".into());
+                let Ok(mut child) = Command::new("python3").arg(&helper).arg("batch")
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return; };
+                if let Some(mut sin) = child.stdin.take() { let _ = sin.write_all(payload.as_bytes()); }
+                if let Some(sout) = child.stdout.take() {
+                    for lr in BufReader::new(sout).lines() {
+                        let Ok(wid) = lr else { break; };
+                        let wid = wid.trim().to_string();
+                        if !wid.is_empty() {
+                            if let Some(img) = decode_image_file(&tdir.join(format!("ws_{}.jpg", wid))) {
+                                let _ = tx.send(WorkerMsg::WsThumb { id: wid, img });
+                            }
+                        }
+                    }
+                }
+                let _ = child.wait();
+            });
+        }
+    }
+
+    fn start_qr_login(&mut self) {
+        let dd = self.app_dir.join("tools/DepotDownloader");
+        if !dd.is_file() { self.status = "DepotDownloader missing".into(); return; }
+        self.cancel_qr_login();
+        self.qr_active = true; self.qr_tex = None;
+        self.status = "Starting Steam QR login...".into();
+        let (data_dir, tx, holder) = (self.data_dir.clone(), self.tx.clone(), Arc::clone(&self.qr_child));
+        thread::spawn(move || {
+            let Ok(mut child) = Command::new(&dd)
+                .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
+                .env("HOME", &data_dir).env("XDG_CONFIG_HOME", &data_dir).env("XDG_DATA_HOME", &data_dir)
+                .args(["-qr", "-remember-password", "-app", "431960", "-pubfile", "973101892", "-manifest-only"])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+                    let _ = tx.send(WorkerMsg::QrDone { ok: false, user: String::new(), msg: "QR spawn error".into() }); return;
+                };
+            let stdout = child.stdout.take();
+            *holder.lock().unwrap() = Some(child);
+            let mut qr_buf = Vec::new();
+            let mut saved_user = String::new();
+            if let Some(out) = stdout {
+                for lr in BufReader::new(out).lines() {
+                    let Ok(raw) = lr else { break; };
+                    let line = strip_ansi(&raw);
+                    let tr = line.trim_end_matches(|c| c == '\r' || c == '\n');
+                    if tr.chars().any(|c| matches!(c, '\u{2588}' | '\u{2580}' | '\u{2584}')) {
+                        qr_buf.push(tr.to_string());
+                    } else {
+                        if qr_buf.len() >= 15 {
+                            if let Some(im) = qr_lines_to_image(&qr_buf) { let _ = tx.send(WorkerMsg::QrImage(im)); }
+                        }
+                        qr_buf.clear();
+                        if let Some(i) = line.find("-username ") {
+                            if let Some(u) = line[i+10..].split_whitespace().next() {
+                                if !u.is_empty() && u != "<username>" { saved_user = u.to_string(); }
+                            }
+                        }
+                    }
+                }
+                if qr_buf.len() >= 15 {
+                    if let Some(im) = qr_lines_to_image(&qr_buf) { let _ = tx.send(WorkerMsg::QrImage(im)); }
+                }
+            }
+            let _ = holder.lock().unwrap().take().and_then(|mut c| c.wait().ok());
+            if !saved_user.is_empty() {
+                let _ = tx.send(WorkerMsg::QrDone { ok: true, user: saved_user.clone(), msg: format!("Signed in permanently as {}", saved_user) });
+            } else {
+                let _ = tx.send(WorkerMsg::QrDone { ok: false, user: String::new(), msg: "QR login canceled or failed.".into() });
+            }
+        });
+    }
+
+    fn cancel_qr_login(&mut self) { self.qr_active = false; self.web_qr_mode = false; self.qr_tex = None; if let Some(mut c) = self.qr_child.lock().unwrap().take() { let _ = c.kill(); } }
+    fn logout_steam(&mut self) { self.steam_user = None; let _ = fs::remove_file(&self.steam_user_path); let _ = fs::remove_dir_all(self.data_dir.join(".config/DepotDownloader")); let _ = fs::remove_dir_all(self.data_dir.join("DepotDownloader")); self.status = "Signed out of Steam.".into(); }
+    fn start_ws_subs(&mut self, page: u32) {
+        if self.ws_loading { return; }
+        self.ws_loading = true; self.ws_mode_subs = true; self.ws_page = page.max(1);
+        let (helper, ddir, tx, pg) = (self.app_dir.join("tools/workshop_helper.py"), self.data_dir.clone(), self.tx.clone(), self.ws_page);
+        self.status = format!("Loading subscriptions (p{})...", pg);
+        thread::spawn(move || {
+            match Command::new("python3").arg(&helper).args(["subs", &ddir.to_string_lossy(), &pg.to_string()]).output() {
+                Ok(o) => {
+                    let err_s = String::from_utf8_lossy(&o.stderr).to_string();
+                    if err_s.contains("NEED_WEB_QR") || o.status.code() == Some(2) {
+                        let _ = tx.send(WorkerMsg::WebQrNeedLogin);
+                        return;
+                    }
+                    if let Ok(items) = serde_json::from_str::<Vec<WorkshopItem>>(&String::from_utf8_lossy(&o.stdout)) {
+                        let err = if items.is_empty() && !o.status.success() { err_s.trim().to_string() } else { String::new() };
+                        let _ = tx.send(WorkerMsg::WsResults { ok: o.status.success() || !items.is_empty(), items, err, page: pg });
+                    } else {
+                        let _ = tx.send(WorkerMsg::WsResults { ok: false, items: vec![], err: "Parse err".into(), page: pg });
+                    }
+                }
+                Err(e) => { let _ = tx.send(WorkerMsg::WsResults { ok: false, items: vec![], err: format!("{}", e), page: pg }); }
+            }
+        });
+    }
+
+    fn start_web_qr_login(&mut self) {
+        self.cancel_qr_login();
+        self.qr_active = true; self.web_qr_mode = true; self.qr_tex = None;
+        self.status = "Generating Steam Subscriptions QR...".into();
+        let (helper, ddir, tx, holder) = (self.app_dir.join("tools/workshop_helper.py"), self.data_dir.clone(), self.tx.clone(), Arc::clone(&self.qr_child));
+        thread::spawn(move || {
+            let Ok(mut child) = Command::new("python3").arg(&helper).args(["webqr", &ddir.to_string_lossy()])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+                    let _ = tx.send(WorkerMsg::QrDone { ok: false, user: String::new(), msg: "Web QR spawn err".into() }); return;
+                };
+            let stdout = child.stdout.take();
+            *holder.lock().unwrap() = Some(child);
+            let mut ok_msg = String::new();
+            let mut ok_flag = false;
+            if let Some(out) = stdout {
+                for lr in BufReader::new(out).lines() {
+                    let Ok(line) = lr else { break; };
+                    if let Some(u) = line.strip_prefix("QR_URL ") {
+                        if let Some(im) = url_to_qr_image(u.trim()) { let _ = tx.send(WorkerMsg::QrImage(im)); }
+                    } else if let Some(acc) = line.strip_prefix("WEB_OK ") {
+                        ok_flag = true; ok_msg = format!("Subscriptions linked ({})!", acc.trim());
+                    } else if let Some(er) = line.strip_prefix("WEB_ERR ") {
+                        ok_msg = format!("Web QR: {}", er.trim());
+                    }
+                }
+            }
+            let _ = holder.lock().unwrap().take().and_then(|mut c| c.wait().ok());
+            let _ = tx.send(WorkerMsg::QrDone { ok: ok_flag, user: String::new(), msg: if ok_msg.is_empty() { "Web QR canceled.".into() } else { ok_msg } });
+        });
+    }
+
+    fn enqueue_ws_download(&mut self, item: WorkshopItem) {
+        if self.steam_user.is_none() {
+            self.status = "Tap Steam QR Login first.".into();
+            return;
+        }
+        if self.dl_active.as_ref().map(|a| a.id == item.id).unwrap_or(false)
+            || self.dl_queue.iter().any(|q| q.id == item.id) {
+            self.status = format!("Already in queue: {}", item.title.chars().take(22).collect::<String>());
+            return;
+        }
+        self.dl_queue.push_back(item.clone());
+        if self.dl_active.is_none() {
+            self.start_next_queued();
+        } else {
+            self.status = format!("Queued #{}: {}", self.dl_queue.len(), item.title.chars().take(22).collect::<String>());
+        }
+    }
+
+    fn start_next_queued(&mut self) {
+        if self.dl_active.is_some() { return; }
+        let Some(item) = self.dl_queue.pop_front() else { return; };
+        let Some(user) = self.steam_user.clone() else {
+            self.dl_queue.clear(); self.status = "Tap Steam QR Login first.".into(); return;
+        };
+        let dd = self.app_dir.join("tools/DepotDownloader");
+        if !dd.is_file() { self.status = "DepotDownloader missing.".into(); return; }
+
+        self.dl_cancel.store(false, Ordering::SeqCst); self.dl_active = Some(item.clone()); self.dl_pct = 0.0;
+        self.dl_stage = format!("Connecting: {}", item.title.chars().take(18).collect::<String>());
+        self.status = self.dl_stage.clone();
+        let auto_shrink = self.ws_auto_shrink;
+        let (data_dir, videos_dir, tx, cflag) = (self.data_dir.clone(), self.videos_dir.clone(), self.tx.clone(), Arc::clone(&self.dl_cancel));
+
+        thread::spawn(move || {
+            let tmp_dir = data_dir.join(format!("ws_tmp/{}", item.id));
+            let _ = fs::remove_dir_all(&tmp_dir); let _ = fs::create_dir_all(&tmp_dir);
+            let Ok(mut child) = Command::new(&dd)
+                .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
+                .env("HOME", &data_dir).env("XDG_CONFIG_HOME", &data_dir).env("XDG_DATA_HOME", &data_dir)
+                .args(["-app", "431960", "-pubfile", &item.id, "-username", &user, "-remember-password", "-dir"])
+                .arg(&tmp_dir).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    let _ = tx.send(WorkerMsg::WsDownloadDone { ok: false, msg: "Spawn err".into(), file_name: String::new() }); return;
+                };
+            let mut last_err = String::new(); let mut need_relogin = false;
+            if let Some(out) = child.stdout.take() {
+                for lr in BufReader::new(out).lines() {
+                    let Ok(raw) = lr else { break; };
+                    let line = strip_ansi(&raw);
+                    if cflag.load(Ordering::Relaxed) { let _ = child.kill(); break; }
+                    if line.contains("Enter account password") { need_relogin = true; let _ = child.kill(); break; }
+                    if let Some(pct_s) = extract_percent(&line) {
+                        let val = pct_s.trim_end_matches('%').parse::<f32>().unwrap_or(0.0).clamp(0.0, 100.0);
+                        let p = if auto_shrink { (val / 100.0) * 0.85 } else { val / 100.0 };
+                        let _ = tx.send(WorkerMsg::WsDownloadProgress(p, format!("{} ({:.0}%)", item.title.chars().take(18).collect::<String>(), val)));
+                    } else if line.contains("AccessDenied") || line.contains("InvalidPassword") || line.contains("failed") || line.contains("Error") {
+                        last_err = line.trim().chars().take(56).collect();
+                    }
+                }
+            }
+            let canceled = cflag.load(Ordering::Relaxed); let ok_proc = if need_relogin || canceled { let _ = child.kill(); false } else { child.wait().map(|s| s.success()).unwrap_or(false) };
+            if !ok_proc {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                let msg = if canceled { "Canceled.".into() } else if need_relogin { "Session expired: tap Re-QR.".into() } else if last_err.is_empty() { "Download failed".into() } else { last_err };
+                let _ = tx.send(WorkerMsg::WsDownloadDone { ok: false, msg, file_name: String::new() }); return;
+            }
+            if let Some(vid) = find_largest_video(&tmp_dir) {
+                let stem = safe_title_stem(&item.title);
+                if auto_shrink {
+                    let dst = format!("{}_{}.mp4", stem, item.id); let out_p = videos_dir.join(&dst);
+                    let _ = tx.send(WorkerMsg::WsDownloadProgress(0.90, format!("Shrinking 480p: {}", stem.chars().take(16).collect::<String>())));
+                    let meta = probe_video(&vid);
+                    let ok_opt = if meta.width > 0 && meta.width <= 640 && meta.height > 0 && meta.height <= 480 && meta.fps <= 31.0 {
+                        Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-i"]).arg(&vid)
+                            .args(["-c:v", "copy", "-an", "-movflags", "+faststart"]).arg(&out_p).status().map(|s| s.success()).unwrap_or(false)
+                    } else {
+                        let vf = "scale=640:480:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=640:480";
+                        let mut cmd = Command::new("ffmpeg");
+                        cmd.args(["-y", "-nostdin", "-loglevel", "error", "-threads", "4", "-i"]).arg(&vid)
+                            .args(["-threads", "4", "-vf", vf, "-pix_fmt", "yuv420p", "-an"]);
+                        if meta.fps > 31.0 { cmd.args(["-r", "30"]); }
+                        cmd.args(["-c:v", "mpeg4", "-q:v", "3", "-mbd", "0", "-vtag", "mp4v", "-movflags", "+faststart"]).arg(&out_p)
+                            .status().map(|s| s.success()).unwrap_or(false)
+                    };
+                    if ok_opt {
+                        let sz = fs::metadata(&out_p).map(|m| human_size(m.len())).unwrap_or_default();
+                        let _ = fs::remove_dir_all(&tmp_dir); let _ = Command::new("sync").status();
+                        let _ = tx.send(WorkerMsg::WsDownloadDone { ok: true, msg: format!("Saved {} ({})", dst, sz), file_name: dst }); return;
+                    }
+                }
+                let ext = vid.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+                let dst = format!("{}_{}.{}", stem, item.id, ext);
+                if fs::copy(&vid, videos_dir.join(&dst)).is_ok() {
+                    let _ = fs::remove_dir_all(&tmp_dir); let _ = Command::new("sync").status();
+                    let _ = tx.send(WorkerMsg::WsDownloadDone { ok: true, msg: format!("Saved {}", dst), file_name: dst }); return;
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let _ = tx.send(WorkerMsg::WsDownloadDone { ok: false, msg: "No video inside (Scene?).".into(), file_name: String::new() });
+        });
+    }
+
+    fn toggle_upload_server(&mut self) {
+        if self.upload_running.load(Ordering::SeqCst) { self.upload_running.store(false, Ordering::SeqCst); self.status = "Wi-Fi stopped.".into(); return; }
+        self.upload_ip = detect_local_ip(); let flag = Arc::clone(&self.upload_running); flag.store(true, Ordering::SeqCst);
+        let (vdir, tx) = (self.videos_dir.clone(), self.tx.clone());
+        thread::spawn(move || {
+            let Ok(l) = TcpListener::bind(("0.0.0.0", UPLOAD_PORT)) else { flag.store(false, Ordering::SeqCst); return; }; let _ = l.set_nonblocking(true);
+            while flag.load(Ordering::SeqCst) { match l.accept() { Ok((st, _)) => { let (vd, t) = (vdir.clone(), tx.clone()); thread::spawn(move || handle_http_client(st, vd, t)); } Err(_) => thread::sleep(Duration::from_millis(80)) } }
+        });
+        self.status = format!("Upload at http://{}:{}", self.upload_ip, UPLOAD_PORT);
+    }
+    fn start_apply(&mut self) {
+        if self.busy { return; } let Some(item) = self.videos.get(self.selected_video).cloned() else { return; };
+        if !self.settings.target_bg && !self.settings.target_screensaver  { self.status = "Select a target.".into(); return; }
+        self.save_settings(); self.busy = true; let pal = self.effective_palette(); self.status = format!("Applying {}...", item.name);
+        let (s, ad, cd, tx) = (self.settings.clone(), self.app_dir.clone(), self.cache_dir.clone(), self.tx.clone());
+        thread::spawn(move || encode_and_apply(item, s, pal, ad, cd, tx));
+    }
+    fn reset_base_theme(&mut self) {
+        let pal = self.effective_palette(); self.settings = AppSettings::default(); self.save_settings();
+        self.status = match ensure_livewall_base_theme(&self.app_dir, true).and_then(|d| write_livewall_inis(&d, &self.settings, pal)) { Ok(()) => "LiveWall base reset.".into(), Err(e) => format!("Reset err: {}", e) };
+    }
+    fn poll_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::PreviewFirst { path, img, auto_pal } => if self.preview_path.as_ref() == Some(&path) { self.auto_palette = auto_pal; self.preview_tex = vec![ctx.load_texture("prev_0", img, TextureOptions::LINEAR)]; self.preview_idx = 0; self.last_frame_at = Instant::now(); },
+                WorkerMsg::PreviewAnim { path, frames } => if self.preview_path.as_ref() == Some(&path) { self.preview_tex = frames.into_iter().enumerate().map(|(i, im)| ctx.load_texture(format!("prev_a{}", i), im, TextureOptions::LINEAR)).collect(); self.preview_idx = 0; self.last_frame_at = Instant::now(); },
+                WorkerMsg::MetaLoaded { path, meta } => { self.meta_cache.insert(path, meta); }
+                WorkerMsg::ApplyProgress(s) => { self.status = s; }
+                WorkerMsg::WsDownloadProgress(pct, s) => { self.dl_pct = pct; self.dl_stage = s.clone(); self.status = s; }
+                WorkerMsg::WebQrNeedLogin => { self.ws_loading = false; self.start_web_qr_login(); }
+                WorkerMsg::ApplyDone { ok, msg, video_name } => { self.busy = false; self.status = msg; if ok { self.active = ActiveState { video_name }; if let Ok(j) = serde_json::to_string_pretty(&self.active) { let _ = fs::write(&self.state_path, j); } } }
+                WorkerMsg::WsResults { ok, items, err, page } => { self.ws_loading = false; self.ws_page = page; self.ws_items = items; self.ws_selected = 0; self.ws_subpage = 0; self.ws_detail_open = false; self.status = if ok { format!("Found {} videos (p{})", self.ws_items.len(), page) } else { format!("Search err: {}", err) }; }
+                WorkerMsg::WsThumb { id, img } => { self.ws_thumbs.insert(id.clone(), ctx.load_texture(format!("wst_{}", id), img, TextureOptions::LINEAR)); }
+                WorkerMsg::QrImage(img) => { self.qr_tex = Some(ctx.load_texture("steam_qr", img, TextureOptions::NEAREST)); self.status = "Scan QR with Steam Mobile App.".into(); }
+                WorkerMsg::QrDone { ok, user, msg } => { let was_web = self.web_qr_mode; self.qr_active = false; self.web_qr_mode = false; self.qr_tex = None; self.status = msg; if ok && !user.is_empty() { let _ = fs::write(&self.steam_user_path, &user); self.steam_user_input = user.clone(); self.steam_user = Some(user); } if ok && was_web { self.start_ws_subs(1); } }
+                WorkerMsg::WsDownloadDone { ok, msg, file_name } => { if let Some(done_item) = self.dl_active.take() { self.dl_history.insert(0, DlHistoryItem { item: done_item, ok, info: msg.clone() }); if self.dl_history.len() > 20 { self.dl_history.truncate(20); } } self.dl_pct = 0.0; self.dl_stage.clear(); self.status = msg; if ok { self.refresh_videos(); if let Some(idx) = self.videos.iter().position(|v| v.name == file_name) { self.selected_video = idx; self.request_selected_preview(); } } self.start_next_queued(); }
+                WorkerMsg::RefreshNeeded => self.refresh_videos(),
+            }
+        }
+    }
+    fn draw_layout_mockup(&self, painter: &egui::Painter, pv_rect: Rect, pal: ThemePalette) {
+        let (sx, sy) = (pv_rect.width() / 640.0, pv_rect.height() / 480.0);
+        let rad = ((self.settings.corner_radius as f32) * sx * 0.85).clamp(1.0, 8.0) as u8;
+        let cr = CornerRadius::same(rad);
+        let bc = pal.base_c32(self.settings.card_alpha);
+        let fc = pal.focus_c32(self.settings.card_alpha.saturating_add(65).min(235));
+        let bf = pal.border_c32(235);
+        let bd = Color32::from_rgba_unmultiplied(pal.muted_border[0], pal.muted_border[1], pal.muted_border[2], 85);
+        if self.settings.show_status_bar {
+            let bar_h = (28.0 * sy).max(12.0);
+            painter.rect_filled(
+                Rect::from_min_size(pv_rect.min, Vec2::new(pv_rect.width(), bar_h)),
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+            );
+            let tc = Color32::from_rgba_unmultiplied(pal.text[0], pal.text[1], pal.text[2], 230);
+            let fsz = (11.0 * sx.max(0.75)).clamp(8.5, 11.5);
+            painter.text(Pos2::new(pv_rect.min.x + 8.0 * sx + 2.0, pv_rect.min.y + bar_h * 0.5), egui::Align2::LEFT_CENTER, "12:45", egui::FontId::proportional(fsz), tc);
+            painter.text(Pos2::new(pv_rect.max.x - 8.0 * sx - 2.0, pv_rect.min.y + bar_h * 0.5), egui::Align2::RIGHT_CENTER, "87%", egui::FontId::proportional(fsz), tc);
+        }
+        let bx = |x: f32, y: f32, w: f32, h: f32, f: bool| {
+            let r = Rect::from_min_size(Pos2::new(pv_rect.min.x + x * sx, pv_rect.min.y + y * sy), Vec2::new(w * sx, h * sy));
+            painter.rect_filled(r, cr, if f { fc } else { bc });
+            painter.rect_stroke(r, cr, Stroke::new(if f { 1.3 } else { 0.8 }, if f { bf } else { bd }), StrokeKind::Inside);
+        };
+        match self.settings.home_layout {
+            HomeLayout::BottomDock => {
+                for i in 0..8 { bx(16.0 + i as f32 * 76.0 + 5.0, 362.0, 66.0, 62.0, i == 0); }
+                if self.settings.show_home_label { bx(225.0, 324.0, 190.0, 26.0, false); }
+            }
+            HomeLayout::Compact4x2 => {
+                for i in 0..8 { bx(60.0 + (i % 4) as f32 * 130.0 + 9.0, 108.0 + (i / 4) as f32 * 124.0 + 9.0, 112.0, 104.0, i == 0); }
+                if self.settings.show_home_label { bx(215.0, 392.0, 210.0, 26.0, false); }
+            }
+            HomeLayout::SideRail => {
+                for i in 0..5 { bx(14.0, 50.0 + i as f32 * 74.0, 64.0, 64.0, i == 0); }
+                if self.settings.show_home_label { bx(225.0, 400.0, 190.0, 26.0, false); }
+            }
+            HomeLayout::MinimalList => {
+                for i in 0..7 { bx(16.0, 62.0 + i as f32 * 48.0, 248.0, 36.0, i == 0); }
+            }
+        }
+    }
+
+    fn draw_preview_frame(&self, painter: &egui::Painter, pvr: Rect, pal: ThemePalette, draw_guide: bool, is_live: bool, show_placeholder: bool) {
+        let cr = CornerRadius::same(7);
+        painter.rect_filled(pvr, cr, Color32::from_rgb(8, 10, 15));
+        if let Some(tex) = self.preview_tex.get(self.preview_idx) {
+            let ts = tex.size_vec2();
+            let (mut uv, mut dr) = (Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), pvr);
+            let (pvw, pvh) = (pvr.width().max(1.0), pvr.height().max(1.0));
+            let (tar, sar) = (pvw / pvh, ts.x / ts.y.max(1.0));
+            match self.settings.fit {
+                FitMode::Cover => {
+                    if sar > tar {
+                        let p = (1.0 - tar / sar) * 0.5;
+                        uv = Rect::from_min_max(Pos2::new(p, 0.0), Pos2::new(1.0 - p, 1.0));
+                    } else {
+                        let p = (1.0 - sar / tar) * 0.5;
+                        uv = Rect::from_min_max(Pos2::new(0.0, p), Pos2::new(1.0, 1.0 - p));
+                    }
+                }
+                FitMode::Fit => {
+                    if sar > tar {
+                        let nh = pvw / sar;
+                        dr = Rect::from_min_size(Pos2::new(pvr.min.x, pvr.min.y + (pvh - nh) * 0.5), Vec2::new(pvw, nh));
+                    } else {
+                        let nw = pvh * sar;
+                        dr = Rect::from_min_size(Pos2::new(pvr.min.x + (pvw - nw) * 0.5, pvr.min.y), Vec2::new(nw, pvh));
+                    }
+                }
+                FitMode::Stretch => {}
+            }
+            let bv = (self.settings.brightness.clamp(0.4, 1.2) * 255.0).min(255.0) as u8;
+            painter.image(tex.id(), dr, uv, Color32::from_rgb(bv, bv, bv));
+        } else if show_placeholder {
+            painter.text(pvr.center(), egui::Align2::CENTER_CENTER, "Select a video", egui::FontId::proportional(13.0), Color32::from_rgb(100, 112, 134));
+        } else {
+            let bg = Color32::from_rgb(
+                pal.base[0].saturating_add(16),
+                pal.base[1].saturating_add(18),
+                pal.base[2].saturating_add(24),
+            );
+            painter.rect_filled(pvr, cr, bg);
+        }
+        if self.settings.shade != ShadeLevel::Off {
+            let a = (self.settings.shade.alpha() * 255.0) as u8;
+            let sh_h = pvr.height() * 0.24;
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(pvr.min.x, pvr.max.y - sh_h), pvr.max),
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(0, 0, 0, a),
+            );
+        }
+        if draw_guide {
+            self.draw_layout_mockup(painter, pvr, pal);
+        }
+        if is_live {
+            let badge = Rect::from_min_size(Pos2::new(pvr.min.x + 8.0, pvr.min.y + 8.0), Vec2::new(48.0, 18.0));
+            painter.rect_filled(badge, CornerRadius::same(9), Color32::from_rgba_unmultiplied(16, 40, 32, 220));
+            painter.rect_stroke(badge, CornerRadius::same(9), Stroke::new(1.0, Color32::from_rgb(54, 198, 139)), StrokeKind::Inside);
+            painter.circle_filled(Pos2::new(badge.min.x + 9.0, badge.center().y), 3.0, Color32::from_rgb(54, 198, 139));
+            painter.text(Pos2::new(badge.min.x + 16.0, badge.center().y), egui::Align2::LEFT_CENTER, "LIVE", egui::FontId::proportional(9.5), Color32::from_rgb(138, 240, 196));
+        }
+        painter.rect_stroke(pvr, cr, Stroke::new(1.0, Color32::from_rgb(42, 52, 70)), StrokeKind::Inside);
+    }
+
+    fn draw_ui(&mut self, ctx: &egui::Context, root_ui: &mut egui::Ui) {
+        self.poll_messages(ctx);
+
+        // Keyboard / D-pad shortcuts
+        if self.tab == Tab::Video {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowUp) && self.selected_video > 0 {
+                    self.selected_video -= 1;
+                    self.confirm_delete = false;
+                    self.request_selected_preview();
+                }
+                if i.key_pressed(egui::Key::ArrowDown) && self.selected_video + 1 < self.videos.len() {
+                    self.selected_video += 1;
+                    self.confirm_delete = false;
+                    self.request_selected_preview();
+                }
+            });
+        }
+
+        if self.ws_loading || self.dl_active.is_some() || self.qr_active || self.busy || self.upload_running.load(Ordering::SeqCst) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.preview_tex.len() > 1 && (self.tab == Tab::Video || self.tab == Tab::Theme) {
+            let iv = (320.0 / self.settings.speed).clamp(140.0, 650.0) as u64;
+            if self.last_frame_at.elapsed() >= Duration::from_millis(iv) {
+                self.preview_idx = (self.preview_idx + 1) % self.preview_tex.len();
+                self.last_frame_at = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        // Design tokens — Obsidian Glass Console UI
+        let c_bg      = Color32::from_rgb(11, 14, 20);
+        let c_bar     = Color32::from_rgb(15, 19, 27);
+        let c_card    = Color32::from_rgb(20, 25, 35);
+        let c_elev    = Color32::from_rgb(27, 34, 48);
+        let c_border  = Color32::from_rgb(36, 45, 62);
+        let c_text    = Color32::from_rgb(240, 243, 248);
+        let c_muted   = Color32::from_rgb(144, 155, 176);
+        let c_dim     = Color32::from_rgb(94, 104, 124);
+        let c_accent  = Color32::from_rgb(80, 141, 248);
+        let c_acc_bg  = Color32::from_rgb(28, 48, 84);
+        let c_green   = Color32::from_rgb(54, 198, 139);
+        let c_amber   = Color32::from_rgb(234, 168, 60);
+        let c_red     = Color32::from_rgb(229, 92, 101);
+        let pal       = self.effective_palette();
+
+        let full = root_ui.max_rect();
+        let (x0, y0, sw, sh) = (full.min.x, full.min.y, full.width().max(320.0), full.height().max(240.0));
+        root_ui.painter().rect_filled(full, CornerRadius::ZERO, c_bg);
+
+        let hh = 44.0;
+        let fh = 26.0;
+        let body_y = y0 + hh;
+        let body_h = (sh - hh - fh).max(160.0);
+        let body_rect = Rect::from_min_size(Pos2::new(x0, body_y), Vec2::new(sw, body_h));
+
+        // --- Helper closures ---
+        let chip_btn = |ui: &mut egui::Ui, label: &str, active: bool, h: f32| -> bool {
+            let fill = if active { c_acc_bg } else { c_elev };
+            let stroke = Stroke::new(1.0, if active { c_accent } else { c_border });
+            let tc = if active { Color32::from_rgb(218, 232, 255) } else { c_muted };
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(11.0).color(tc))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(0.0, h)),
+            ).clicked()
+        };
+
+        // --- Header Bar (44px) ---
+        let header_r = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(sw, hh));
+        root_ui.painter().rect_filled(header_r, CornerRadius::ZERO, c_bar);
+        root_ui.painter().line_segment([Pos2::new(x0, body_y), Pos2::new(x0 + sw, body_y)], Stroke::new(1.0, c_border));
+
+        if self.dl_active.is_some() {
+            let pw = sw * self.dl_pct.clamp(0.03, 1.0);
+            root_ui.painter().rect_filled(
+                Rect::from_min_size(Pos2::new(x0, body_y - 2.0), Vec2::new(pw, 2.0)),
+                CornerRadius::ZERO,
+                c_accent,
+            );
+        }
+
+        let mut h_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(x0 + 12.0, y0), Vec2::new(sw - 24.0, hh))));
+        h_ui.horizontal_centered(|ui| {
+            // Brand mark
+            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_r.center(), 4.5, c_accent);
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("LiveWall").size(15.0).strong().color(c_text));
+
+            // Right-aligned pill tab bar
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let q_cnt = self.dl_queue.len() + if self.dl_active.is_some() { 1 } else { 0 };
+                let dl_lbl = if q_cnt > 0 { format!("Queue ({})", q_cnt) } else { "Queue".into() };
+                let tabs = [
+                    (Tab::Downloads, dl_lbl),
+                    (Tab::Workshop, "Workshop".into()),
+                    (Tab::Theme, "Theme".into()),
+                    (Tab::Video, "Library".into()),
+                ];
+                for (t, lbl) in tabs {
+                    let on = self.tab == t;
+                    let fill = if on { c_accent } else { Color32::TRANSPARENT };
+                    let stroke = if on { Stroke::NONE } else { Stroke::new(1.0, Color32::TRANSPARENT) };
+                    let tc = if on { Color32::WHITE } else { c_muted };
+                    let resp = ui.add(
+                        egui::Button::new(egui::RichText::new(&lbl).size(11.5).strong().color(tc))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    );
+                    if !on && resp.hovered() {
+                        ui.painter().rect_filled(resp.rect, CornerRadius::same(7), c_elev);
+                        ui.painter().text(resp.rect.center(), egui::Align2::CENTER_CENTER, &lbl, egui::FontId::proportional(11.5), c_text);
+                    }
+                    if resp.clicked() {
+                        self.tab = t;
+                        if t == Tab::Workshop && self.ws_items.is_empty() && !self.ws_loading {
+                            self.start_ws_search(1);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        });
+
+        // --- Tab Content ---
+        match self.tab {
+            Tab::Video => {
+                let pad = 12.0;
+                let gap = 10.0;
+                let left_w = 228.0;
+                let right_x = x0 + pad + left_w + gap;
+                let right_w = (sw - pad * 2.0 - left_w - gap).max(200.0);
+
+                // Left Card: Video Library
+                let left_card = Rect::from_min_size(Pos2::new(x0 + pad, body_y + pad), Vec2::new(left_w, body_h - pad * 2.0));
+                root_ui.painter().rect_filled(left_card, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(left_card, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+
+                let mut l_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(left_card.shrink2(Vec2::new(10.0, 9.0))));
+                l_ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Videos ({})", self.videos.len())).size(12.5).strong().color(c_text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let up_on = self.upload_running.load(Ordering::SeqCst);
+                        let wf_lbl = if up_on { "WiFi ON" } else { "WiFi" };
+                        let wf_fill = if up_on { Color32::from_rgb(18, 46, 36) } else { c_elev };
+                        let wf_stroke = Stroke::new(1.0, if up_on { c_green } else { c_border });
+                        let wf_tc = if up_on { c_green } else { c_muted };
+                        if ui.add(
+                            egui::Button::new(egui::RichText::new(wf_lbl).size(10.5).strong().color(wf_tc))
+                                .fill(wf_fill)
+                                .stroke(wf_stroke)
+                                .corner_radius(CornerRadius::same(5))
+                                .min_size(Vec2::new(0.0, 22.0)),
+                        ).clicked() {
+                            self.toggle_upload_server();
+                        }
+                    });
+                });
+
+                if self.upload_running.load(Ordering::SeqCst) {
+                    l_ui.add_space(4.0);
+                    let url_str = format!("http://{}:{}", self.upload_ip, UPLOAD_PORT);
+                    let br_h = 22.0;
+                    let (br, _) = l_ui.allocate_exact_size(Vec2::new(l_ui.available_width(), br_h), egui::Sense::hover());
+                    l_ui.painter().rect_filled(br, CornerRadius::same(5), Color32::from_rgb(15, 36, 29));
+                    l_ui.painter().rect_stroke(br, CornerRadius::same(5), Stroke::new(1.0, Color32::from_rgb(38, 120, 88)), StrokeKind::Inside);
+                    l_ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, url_str, egui::FontId::proportional(10.5), Color32::from_rgb(138, 240, 196));
+                }
+
+                l_ui.add_space(6.0);
+                let footer_h = 30.0;
+                let list_h = (l_ui.available_height() - footer_h - 4.0).max(80.0);
+
+                egui::ScrollArea::vertical().id_salt("lib_list_sc").max_height(list_h).show(&mut l_ui, |ui| {
+                    if self.videos.is_empty() {
+                        ui.add_space(36.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("No videos yet").size(12.5).color(c_muted));
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Use Workshop or WiFi").size(10.5).color(c_dim));
+                        });
+                    }
+                    let videos_snap = self.videos.clone();
+                    for (i, v) in videos_snap.iter().enumerate() {
+                        let sel = i == self.selected_video;
+                        let is_act = self.active.video_name == v.name;
+                        let row_h = 42.0;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
+                        let fill = if sel { c_acc_bg } else if resp.hovered() { c_elev } else { Color32::from_rgb(23, 29, 41) };
+                        let stroke = Stroke::new(1.0, if sel { c_accent } else { Color32::TRANSPARENT });
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                        ui.painter().rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                        if sel {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(Pos2::new(rect.min.x + 2.0, rect.min.y + 8.0), Vec2::new(3.0, rect.height() - 16.0)),
+                                CornerRadius::same(2),
+                                c_accent,
+                            );
+                        }
+                        let max_ch = if is_act { 15 } else { 20 };
+                        let name_disp: String = if v.name.chars().count() > max_ch {
+                            format!("{}…", v.name.chars().take(max_ch - 1).collect::<String>())
+                        } else {
+                            v.name.clone()
+                        };
+                        let tc = if sel { c_text } else { Color32::from_rgb(205, 213, 226) };
+                        ui.painter().text(Pos2::new(rect.min.x + 11.0, rect.min.y + 14.0), egui::Align2::LEFT_CENTER, &name_disp, egui::FontId::proportional(12.0), tc);
+                        ui.painter().text(Pos2::new(rect.min.x + 11.0, rect.min.y + 29.0), egui::Align2::LEFT_CENTER, human_size(v.size_bytes), egui::FontId::proportional(10.0), c_dim);
+                        if is_act {
+                            let pill = Rect::from_min_size(Pos2::new(rect.max.x - 42.0, rect.min.y + 13.0), Vec2::new(34.0, 16.0));
+                            ui.painter().rect_filled(pill, CornerRadius::same(8), Color32::from_rgb(18, 48, 37));
+                            ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, "LIVE", egui::FontId::proportional(9.0), c_green);
+                        }
+                        if resp.clicked() {
+                            self.selected_video = i;
+                            self.confirm_delete = false;
+                            self.request_selected_preview();
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+
+                // Left Footer Actions
+                let act_rect = Rect::from_min_size(Pos2::new(left_card.min.x + 10.0, left_card.max.y - 34.0), Vec2::new(left_w - 20.0, 26.0));
+                let mut lf_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(act_rect));
+                lf_ui.horizontal(|ui| {
+                    if ui.add_sized(Vec2::new(72.0, 25.0), egui::Button::new(egui::RichText::new("Refresh").size(11.0).color(c_muted)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(6))).clicked() {
+                        self.refresh_videos();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.videos.is_empty() {
+                            let dt = if self.confirm_delete { "Confirm?" } else { "Delete" };
+                            let d_fill = if self.confirm_delete { Color32::from_rgb(76, 26, 30) } else { c_elev };
+                            let d_stroke = Stroke::new(1.0, if self.confirm_delete { c_red } else { c_border });
+                            let d_tc = if self.confirm_delete { c_red } else { c_muted };
+                            if ui.add_sized(Vec2::new(72.0, 25.0), egui::Button::new(egui::RichText::new(dt).size(11.0).color(d_tc)).fill(d_fill).stroke(d_stroke).corner_radius(CornerRadius::same(6))).clicked() {
+                                if self.confirm_delete {
+                                    if let Some(it) = self.videos.get(self.selected_video).cloned() {
+                                        let _ = fs::remove_file(&it.path);
+                                        self.status = format!("Deleted {}", it.name);
+                                        self.refresh_videos();
+                                    }
+                                    self.confirm_delete = false;
+                                } else {
+                                    self.confirm_delete = true;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // Right Area: Live Preview Card + Details + Apply Button
+                let right_card = Rect::from_min_size(Pos2::new(right_x, body_y + pad), Vec2::new(right_w, body_h - pad * 2.0));
+                root_ui.painter().rect_filled(right_card, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(right_card, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+
+                let inner_r = right_card.shrink2(Vec2::new(12.0, 10.0));
+                let mut r_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(inner_r));
+
+                // Fit 4:3 preview strictly inside available vertical budget
+                let max_pvh = (inner_r.height() - 102.0).max(120.0);
+                let mut pvw = inner_r.width();
+                let mut pvh = pvw * 0.75;
+                if pvh > max_pvh {
+                    pvh = max_pvh;
+                    pvw = pvh * 4.0 / 3.0;
+                }
+                let is_live = self.videos.get(self.selected_video).map(|v| v.name == self.active.video_name).unwrap_or(false);
+                r_ui.vertical_centered(|ui| {
+                    let (pvr, _) = ui.allocate_exact_size(Vec2::new(pvw, pvh), egui::Sense::hover());
+                    self.draw_preview_frame(ui.painter(), pvr, pal, self.show_guide, is_live, true);
+                });
+
+                r_ui.add_space(8.0);
+                if let Some(it) = self.videos.get(self.selected_video) {
+                    let title_disp: String = if it.name.chars().count() > 36 {
+                        format!("{}…", it.name.chars().take(35).collect::<String>())
+                    } else {
+                        it.name.clone()
+                    };
+                    r_ui.label(egui::RichText::new(title_disp).size(13.0).strong().color(c_text));
+                    r_ui.add_space(2.0);
+                    let meta_str = if let Some(m) = self.meta_cache.get(&it.path) {
+                        format!("{}×{}  ·  {:.0} fps  ·  {:.1}s  ·  {}", m.width, m.height, m.fps, m.duration, human_size(it.size_bytes))
+                    } else {
+                        human_size(it.size_bytes)
+                    };
+                    r_ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(meta_str).size(11.0).color(c_muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if chip_btn(ui, "Guide", self.show_guide, 21.0) {
+                                self.show_guide = !self.show_guide;
+                            }
+                            ui.add_space(4.0);
+                            let next_fit = match self.settings.fit { FitMode::Cover => FitMode::Fit, FitMode::Fit => FitMode::Stretch, FitMode::Stretch => FitMode::Cover };
+                            if chip_btn(ui, self.settings.fit.label(), false, 21.0) {
+                                self.settings.fit = next_fit;
+                            }
+                        });
+                    });
+                } else {
+                    r_ui.label(egui::RichText::new("No video selected").size(12.5).color(c_muted));
+                }
+
+                // Bottom-pinned Apply Button
+                let btn_r = Rect::from_min_size(Pos2::new(inner_r.min.x, inner_r.max.y - 36.0), Vec2::new(inner_r.width(), 36.0));
+                let mut b_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(btn_r));
+                let btn_txt = if self.busy { "Applying Wallpaper…" } else { "Apply Wallpaper" };
+                let btn_fill = if self.busy || self.videos.is_empty() { c_elev } else { c_accent };
+                let btn_tc = if self.busy || self.videos.is_empty() { c_dim } else { Color32::WHITE };
+                if b_ui.add_sized(
+                    Vec2::new(btn_r.width(), 36.0),
+                    egui::Button::new(egui::RichText::new(btn_txt).size(13.5).strong().color(btn_tc))
+                        .fill(btn_fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7)),
+                ).clicked() && !self.busy && !self.videos.is_empty() {
+                    self.start_apply();
+                }
+            }
+
+            Tab::Theme => {
+                let pad = 12.0;
+                let gap = 10.0;
+                let side_w = 192.0;
+                let left_w = (sw - pad * 2.0 - side_w - gap).max(280.0);
+
+                // Left scrollable option cards
+                let left_r = Rect::from_min_size(Pos2::new(x0 + pad, body_y + pad), Vec2::new(left_w, body_h - pad * 2.0));
+                let mut l_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(left_r));
+
+                let card_frame = |ui: &mut egui::Ui, title: &str, add_contents: &mut dyn FnMut(&mut egui::Ui)| {
+                    egui::Frame::NONE
+                        .fill(c_card)
+                        .stroke(Stroke::new(1.0, c_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(title).size(11.5).strong().color(c_text));
+                            ui.add_space(5.0);
+                            add_contents(ui);
+                        });
+                    ui.add_space(7.0);
+                };
+
+                egui::ScrollArea::vertical().id_salt("theme_cfg_sc").max_height(left_r.height()).show(&mut l_ui, |ui| {
+                    // Card 1: Layout
+                    card_frame(ui, "Layout", &mut |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Home").size(11.0).color(c_dim)));
+                            for hl in HomeLayout::ALL {
+                                if chip_btn(ui, hl.label(), self.settings.home_layout == *hl, 22.0) {
+                                    self.settings.home_layout = *hl;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Games").size(11.0).color(c_dim)));
+                            for gl in GamesLayout::ALL {
+                                if chip_btn(ui, gl.label(), self.settings.games_layout == *gl, 22.0) {
+                                    self.settings.games_layout = *gl;
+                                }
+                            }
+                        });
+                    });
+
+                    // Card 2: Appearance
+                    card_frame(ui, "Appearance", &mut |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for pr in PalettePreset::ALL {
+                                let pp = ThemePalette::from_preset(*pr, self.auto_palette);
+                                let on = self.settings.palette == *pr;
+                                let sw_col = Color32::from_rgb(pp.border[0], pp.border[1], pp.border[2]);
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(54.0, 22.0), egui::Sense::click());
+                                ui.painter().rect_filled(r, CornerRadius::same(6), if on { c_acc_bg } else { c_elev });
+                                ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, if on { c_accent } else { c_border }), StrokeKind::Inside);
+                                ui.painter().circle_filled(Pos2::new(r.min.x + 9.0, r.center().y), 4.0, sw_col);
+                                ui.painter().text(Pos2::new(r.min.x + 17.0, r.center().y), egui::Align2::LEFT_CENTER, pr.label(), egui::FontId::proportional(10.0), if on { c_text } else { c_muted });
+                                if resp.clicked() { self.settings.palette = *pr; }
+                            }
+                        });
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Opacity").size(11.0).color(c_dim)));
+                            for (l, a) in [("Clear", 75u8), ("Soft", 120u8), ("Frost", 165u8), ("Solid", 220u8)] {
+                                if chip_btn(ui, l, self.settings.card_alpha == a, 22.0) { self.settings.card_alpha = a; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Corners").size(11.0).color(c_dim)));
+                            for (l, rd) in [("Sharp", 4u8), ("Soft", 12u8), ("Round", 18u8)] {
+                                if chip_btn(ui, l, self.settings.corner_radius == rd, 22.0) { self.settings.corner_radius = rd; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            if chip_btn(ui, "Status Bar", self.settings.show_status_bar, 22.0) { self.settings.show_status_bar = !self.settings.show_status_bar; }
+                            if chip_btn(ui, "Home Label", self.settings.show_home_label, 22.0) { self.settings.show_home_label = !self.settings.show_home_label; }
+                            if chip_btn(ui, "Grid Text", self.settings.show_grid_text, 22.0) { self.settings.show_grid_text = !self.settings.show_grid_text; }
+                        });
+                    });
+
+                    // Card 3: Video Output
+                    card_frame(ui, "Video Output", &mut |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Fit").size(11.0).color(c_dim)));
+                            for fm in [FitMode::Cover, FitMode::Fit, FitMode::Stretch] {
+                                if chip_btn(ui, fm.label(), self.settings.fit == fm, 22.0) { self.settings.fit = fm; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Shade").size(11.0).color(c_dim)));
+                            for sh in [ShadeLevel::Off, ShadeLevel::Subtle, ShadeLevel::Medium, ShadeLevel::Strong] {
+                                if chip_btn(ui, sh.label(), self.settings.shade == sh, 22.0) { self.settings.shade = sh; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Quality").size(11.0).color(c_dim)));
+                            for q in [Quality::Compact, Quality::Balanced, Quality::High] {
+                                if chip_btn(ui, q.label(), self.settings.quality == q, 22.0) { self.settings.quality = q; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Bright").size(11.0).color(c_dim)));
+                            for (l, v) in [("70%", 0.70), ("85%", 0.85), ("100%", 1.0)] {
+                                if chip_btn(ui, l, (self.settings.brightness - v).abs() < 0.04, 22.0) { self.settings.brightness = v; }
+                            }
+                            ui.add_space(6.0);
+                            for (l, v) in [("0.5×", 0.5), ("1×", 1.0), ("1.5×", 1.5)] {
+                                if chip_btn(ui, l, (self.settings.speed - v).abs() < 0.05, 22.0) { self.settings.speed = v; }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            ui.add_sized(Vec2::new(50.0, 22.0), egui::Label::new(egui::RichText::new("Trim").size(11.0).color(c_dim)));
+                            if ui.add_sized(Vec2::new(22.0, 22.0), egui::Button::new("-").fill(c_elev).corner_radius(CornerRadius::same(5))).clicked() {
+                                self.settings.start_sec = self.settings.start_sec.saturating_sub(2);
+                            }
+                            ui.label(egui::RichText::new(format!("{}s", self.settings.start_sec)).size(11.0).color(c_text));
+                            if ui.add_sized(Vec2::new(22.0, 22.0), egui::Button::new("+").fill(c_elev).corner_radius(CornerRadius::same(5))).clicked() {
+                                self.settings.start_sec = self.settings.start_sec.saturating_add(2);
+                            }
+                            ui.add_space(4.0);
+                            for (l, ln) in [("All", 0), ("10s", 10), ("15s", 15), ("30s", 30)] {
+                                if chip_btn(ui, l, self.settings.length_sec == ln, 22.0) { self.settings.length_sec = ln; }
+                            }
+                        });
+                    });
+
+                    // Card 4: Apply Targets
+                    card_frame(ui, "Deploy Targets", &mut |ui| {
+                        ui.horizontal(|ui| {
+                            if chip_btn(ui, "Background", self.settings.target_bg, 24.0) { self.settings.target_bg = !self.settings.target_bg; }
+                            if chip_btn(ui, "Screensaver", self.settings.target_screensaver, 24.0) { self.settings.target_screensaver = !self.settings.target_screensaver; }
+                        });
+                    });
+                });
+
+                // Right Column: Live Theme Preview + Apply / Reset
+                let side_r = Rect::from_min_size(Pos2::new(left_r.max.x + gap, body_y + pad), Vec2::new(side_w, body_h - pad * 2.0));
+                root_ui.painter().rect_filled(side_r, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(side_r, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+
+                let mut s_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(side_r.shrink2(Vec2::new(10.0, 10.0))));
+                s_ui.label(egui::RichText::new("Live Preview").size(12.0).strong().color(c_text));
+                s_ui.add_space(6.0);
+                let mpw = side_w - 20.0;
+                let mph = mpw * 0.75;
+                let (mpr, _) = s_ui.allocate_exact_size(Vec2::new(mpw, mph), egui::Sense::hover());
+                self.draw_preview_frame(s_ui.painter(), mpr, pal, true, false, false);
+
+                s_ui.add_space(8.0);
+                s_ui.label(egui::RichText::new(format!("{} · {}", self.settings.home_layout.label(), self.settings.palette.label())).size(11.0).color(c_muted));
+                s_ui.label(egui::RichText::new(format!("{} · {}", self.settings.quality.label(), self.settings.fit.label())).size(10.5).color(c_dim));
+
+                // Bottom-pinned buttons inside side card
+                let btn_block = Rect::from_min_size(Pos2::new(side_r.min.x + 10.0, side_r.max.y - 78.0), Vec2::new(side_w - 20.0, 68.0));
+                let mut sb_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(btn_block));
+                let bt = if self.busy { "Applying…" } else { "Apply Theme" };
+                let bf = if self.busy || self.videos.is_empty() { c_elev } else { c_accent };
+                let btc = if self.busy || self.videos.is_empty() { c_dim } else { Color32::WHITE };
+                if sb_ui.add_sized(
+                    Vec2::new(btn_block.width(), 34.0),
+                    egui::Button::new(egui::RichText::new(bt).size(12.5).strong().color(btc)).fill(bf).corner_radius(CornerRadius::same(7)),
+                ).clicked() && !self.busy && !self.videos.is_empty() {
+                    self.start_apply();
+                }
+                sb_ui.add_space(6.0);
+                let rt = if self.confirm_reset { "Confirm Reset?" } else { "Reset Theme" };
+                let rf = if self.confirm_reset { Color32::from_rgb(76, 26, 30) } else { c_elev };
+                let rs = Stroke::new(1.0, if self.confirm_reset { c_red } else { c_border });
+                let rtc = if self.confirm_reset { c_red } else { c_muted };
+                if sb_ui.add_sized(
+                    Vec2::new(btn_block.width(), 28.0),
+                    egui::Button::new(egui::RichText::new(rt).size(11.0).color(rtc)).fill(rf).stroke(rs).corner_radius(CornerRadius::same(6)),
+                ).clicked() {
+                    if self.confirm_reset {
+                        self.reset_base_theme();
+                        self.confirm_reset = false;
+                    } else {
+                        self.confirm_reset = true;
+                    }
+                }
+            }
+
+            Tab::Workshop => {
+                let pad = 12.0;
+                let inner_w = sw - pad * 2.0;
+                let top_y = body_y + 10.0;
+
+                // Row 1: Command Strip (exact fixed 32px height — zero overlap!)
+                let bar_r = Rect::from_min_size(Pos2::new(x0 + pad, top_y), Vec2::new(inner_w, 32.0));
+                let mut cmd_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(bar_r));
+                cmd_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    let auth_w = 78.0;
+                    let go_w = 56.0;
+                    let flt_w = 74.0;
+                    let search_w = (inner_w - auth_w - go_w - flt_w - 18.0).max(120.0);
+
+                    if let Some(u) = self.steam_user.clone() {
+                        let short_u: String = u.chars().take(8).collect();
+                        if ui.add_sized(Vec2::new(auth_w, 30.0), egui::Button::new(egui::RichText::new(short_u).size(11.0).color(c_green)).fill(Color32::from_rgb(18, 46, 36)).stroke(Stroke::new(1.0, c_green)).corner_radius(CornerRadius::same(6))).clicked() {
+                            self.start_qr_login();
+                        }
+                    } else if self.qr_active {
+                        if ui.add_sized(Vec2::new(auth_w, 30.0), egui::Button::new(egui::RichText::new("Cancel").size(11.0).color(c_red)).fill(Color32::from_rgb(64, 24, 28)).stroke(Stroke::new(1.0, c_red)).corner_radius(CornerRadius::same(6))).clicked() {
+                            self.cancel_qr_login();
+                        }
+                    } else if ui.add_sized(Vec2::new(auth_w, 30.0), egui::Button::new(egui::RichText::new("Sign In").size(11.0).strong().color(c_text)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(6))).clicked() {
+                        self.start_qr_login();
+                    }
+
+                    let te = ui.add_sized(
+                        Vec2::new(search_w, 30.0),
+                        egui::TextEdit::singleline(&mut self.ws_query)
+                            .font(egui::FontId::proportional(12.5))
+                            .hint_text("Search Workshop (Y = keyboard)…"),
+                    );
+                    let enter_hit = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    if ui.add_sized(Vec2::new(go_w, 30.0), egui::Button::new(egui::RichText::new("Go").size(11.5).strong().color(Color32::WHITE)).fill(c_accent).corner_radius(CornerRadius::same(6))).clicked() || enter_hit {
+                        self.ws_show_filters = false;
+                        self.ws_detail_open = false;
+                        self.start_ws_search(1);
+                    }
+
+                    let fcnt = self.ws_tags.len() + if self.ws_res_filter.is_empty() { 0 } else { 1 } + if self.ws_max_mb > 0 { 1 } else { 0 };
+                    let flbl = if fcnt > 0 { format!("Filter ({})", fcnt) } else { "Filter".into() };
+                    let f_on = self.ws_show_filters || fcnt > 0;
+                    if ui.add_sized(
+                        Vec2::new(flt_w, 30.0),
+                        egui::Button::new(egui::RichText::new(flbl).size(11.0).strong().color(if f_on { Color32::WHITE } else { c_muted }))
+                            .fill(if f_on { c_acc_bg } else { c_elev })
+                            .stroke(Stroke::new(1.0, if f_on { c_accent } else { c_border }))
+                            .corner_radius(CornerRadius::same(6)),
+                    ).clicked() {
+                        self.ws_show_filters = !self.ws_show_filters;
+                        self.ws_detail_open = false;
+                    }
+                });
+
+                let content_y = top_y + 40.0;
+                let content_bot = body_y + body_h - 10.0;
+                let content_h = (content_bot - content_y).max(120.0);
+                let content_r = Rect::from_min_size(Pos2::new(x0 + pad, content_y), Vec2::new(inner_w, content_h));
+
+                if self.qr_active {
+                    root_ui.painter().rect_filled(content_r, CornerRadius::same(9), c_card);
+                    root_ui.painter().rect_stroke(content_r, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+                    let mut q_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(content_r.shrink(14.0)));
+                    q_ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("Scan with Steam Mobile App").size(14.0).strong().color(c_text));
+                        ui.add_space(10.0);
+                        if let Some(qt) = &self.qr_tex {
+                            let qsz = (content_r.height() - 96.0).clamp(150.0, 210.0);
+                            let (qr_r, _) = ui.allocate_exact_size(Vec2::new(qsz, qsz), egui::Sense::hover());
+                            ui.painter().rect_filled(qr_r.expand(8.0), CornerRadius::same(8), Color32::WHITE);
+                            ui.painter().image(qt.id(), qr_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        } else {
+                            ui.add_space(44.0);
+                            ui.label(egui::RichText::new("Generating QR code…").size(12.5).color(c_muted));
+                        }
+                        if self.steam_user.is_some() {
+                            ui.add_space(10.0);
+                            if ui.add(egui::Button::new(egui::RichText::new("Sign Out").size(11.0).color(c_red)).fill(c_elev).corner_radius(CornerRadius::same(6))).clicked() {
+                                self.cancel_qr_login();
+                                self.logout_steam();
+                            }
+                        }
+                    });
+                } else if self.ws_detail_open {
+                    root_ui.painter().rect_filled(content_r, CornerRadius::same(9), c_card);
+                    root_ui.painter().rect_stroke(content_r, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+                    if let Some(it) = self.ws_items.get(self.ws_selected).cloned() {
+                        let dr_in = content_r.shrink(14.0);
+                        let img_w = (dr_in.width() * 0.45).clamp(190.0, 260.0);
+                        let img_h = (img_w * 0.75).min(dr_in.height() - 8.0);
+                        let ir = Rect::from_min_size(Pos2::new(dr_in.min.x, dr_in.min.y + (dr_in.height() - img_h) * 0.5), Vec2::new(img_w, img_h));
+                        root_ui.painter().rect_filled(ir, CornerRadius::same(7), Color32::from_rgb(8, 10, 15));
+                        if let Some(tex) = self.ws_thumbs.get(&it.id) {
+                            root_ui.painter().image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        } else {
+                            root_ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, "Loading…", egui::FontId::proportional(12.0), c_dim);
+                        }
+                        root_ui.painter().rect_stroke(ir, CornerRadius::same(7), Stroke::new(1.0, c_border), StrokeKind::Inside);
+
+                        let info_r = Rect::from_min_max(Pos2::new(ir.max.x + 16.0, dr_in.min.y), dr_in.max);
+                        let mut d_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(info_r));
+                        d_ui.label(egui::RichText::new(&it.title).size(14.5).strong().color(c_text));
+                        d_ui.add_space(8.0);
+                        let sz_s = if it.size > 0 { human_size(it.size) } else { "Unknown size".into() };
+                        d_ui.horizontal(|ui| {
+                            let (pr, _) = ui.allocate_exact_size(Vec2::new(78.0, 20.0), egui::Sense::hover());
+                            ui.painter().rect_filled(pr, CornerRadius::same(6), c_acc_bg);
+                            ui.painter().text(pr.center(), egui::Align2::CENTER_CENTER, &sz_s, egui::FontId::proportional(10.5), Color32::from_rgb(180, 212, 255));
+                            if !it.res.is_empty() {
+                                ui.label(egui::RichText::new(&it.res).size(11.0).color(c_muted));
+                            }
+                        });
+                        d_ui.add_space(4.0);
+                        d_ui.label(egui::RichText::new(format!("ID: {}", it.id)).size(10.5).color(c_dim));
+                        d_ui.add_space(10.0);
+                        if chip_btn(&mut d_ui, "Auto-scale to 480p", self.ws_auto_shrink, 24.0) {
+                            self.ws_auto_shrink = !self.ws_auto_shrink;
+                        }
+
+                        let btn_box = Rect::from_min_size(Pos2::new(info_r.min.x, info_r.max.y - 74.0), Vec2::new(info_r.width(), 68.0));
+                        let mut db_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(btn_box));
+                        let is_dl = self.dl_active.as_ref().map(|a| a.id == it.id).unwrap_or(false);
+                        let q_pos = self.dl_queue.iter().position(|q| q.id == it.id);
+                        let alr = self.videos.iter().any(|v| v.name.contains(&it.id));
+                        let bt = if is_dl {
+                            format!("Downloading {:.0}%", self.dl_pct * 100.0)
+                        } else if let Some(qp) = q_pos {
+                            format!("Queued (#{})", qp + 1)
+                        } else if self.dl_active.is_some() {
+                            "Add to Queue".into()
+                        } else if alr {
+                            "Download Again".into()
+                        } else {
+                            "Download".into()
+                        };
+                        let bc = if is_dl { Color32::from_rgb(76, 62, 24) } else if q_pos.is_some() { c_elev } else { c_accent };
+                        if db_ui.add_sized(Vec2::new(btn_box.width(), 34.0), egui::Button::new(egui::RichText::new(bt).size(13.0).strong().color(Color32::WHITE)).fill(bc).corner_radius(CornerRadius::same(7))).clicked() {
+                            self.enqueue_ws_download(it);
+                        }
+                        db_ui.add_space(6.0);
+                        if db_ui.add_sized(Vec2::new(btn_box.width(), 28.0), egui::Button::new(egui::RichText::new("Back to Browse").size(11.5).color(c_muted)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(6))).clicked() {
+                            self.ws_detail_open = false;
+                        }
+                    }
+                } else if self.ws_show_filters {
+                    root_ui.painter().rect_filled(content_r, CornerRadius::same(9), c_card);
+                    root_ui.painter().rect_stroke(content_r, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+                    let fr_in = content_r.shrink(12.0);
+                    let mut f_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(fr_in));
+                    egui::ScrollArea::vertical().id_salt("ws_flt_sc").max_height(fr_in.height() - 44.0).show(&mut f_ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            ui.add_sized(Vec2::new(72.0, 22.0), egui::Label::new(egui::RichText::new("Sort").size(11.0).strong().color(c_muted)));
+                            for (k, lbl) in [("trend", "Trending"), ("toprated", "Top Rated"), ("mostsubscribed", "Popular"), ("mostrecent", "Recent"), ("textrelevance", "Relevant")] {
+                                if chip_btn(ui, lbl, self.ws_sort == k, 22.0) { self.ws_sort = k.into(); }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            ui.add_sized(Vec2::new(72.0, 22.0), egui::Label::new(egui::RichText::new("Resolution").size(11.0).strong().color(c_muted)));
+                            for (k, lbl) in [("", "Any"), ("1920 x 1080", "1080p"), ("Mobile", "Mobile"), ("Other resolution", "4:3"), ("3840 x 2160", "4K")] {
+                                if chip_btn(ui, lbl, self.ws_res_filter == k, 22.0) { self.ws_res_filter = k.into(); }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            ui.add_sized(Vec2::new(72.0, 22.0), egui::Label::new(egui::RichText::new("Max Size").size(11.0).strong().color(c_muted)));
+                            for (mb, lbl) in [(0u64, "Any"), (30, "< 30 MB"), (80, "< 80 MB"), (150, "< 150 MB")] {
+                                if chip_btn(ui, lbl, self.ws_max_mb == mb, 22.0) { self.ws_max_mb = mb; }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Tags").size(11.0).strong().color(c_muted));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            for tg in ["Anime", "Pixel Art", "Retro", "Cyberpunk", "Sci-Fi", "Nature", "Fantasy", "Abstract", "Music", "Game", "Space", "Relaxing", "Minimalist", "City", "Landscape"] {
+                                let on = self.ws_tags.contains(tg);
+                                if chip_btn(ui, tg, on, 22.0) {
+                                    if on { self.ws_tags.remove(tg); } else { self.ws_tags.insert(tg.into()); }
+                                }
+                            }
+                        });
+                    });
+                    let f_btn_r = Rect::from_min_size(Pos2::new(fr_in.min.x, fr_in.max.y - 34.0), Vec2::new(fr_in.width(), 34.0));
+                    let mut fb_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(f_btn_r));
+                    fb_ui.horizontal(|ui| {
+                        if ui.add_sized(Vec2::new(fr_in.width() - 94.0, 32.0), egui::Button::new(egui::RichText::new("Apply Filters").size(12.5).strong().color(Color32::WHITE)).fill(c_accent).corner_radius(CornerRadius::same(7))).clicked() {
+                            self.ws_show_filters = false;
+                            self.start_ws_search(1);
+                        }
+                        if ui.add_sized(Vec2::new(86.0, 32.0), egui::Button::new(egui::RichText::new("Reset").size(11.5).color(c_muted)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(7))).clicked() {
+                            self.ws_sort = "trend".into();
+                            self.ws_res_filter.clear();
+                            self.ws_max_mb = 0;
+                            self.ws_tags.clear();
+                        }
+                    });
+                } else {
+                    // Row 2: Category Chip Strip (fixed 26px — zero overlap with grid!)
+                    let chip_r = Rect::from_min_size(Pos2::new(x0 + pad, content_y), Vec2::new(inner_w, 26.0));
+                    let mut ch_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(chip_r));
+                    ch_ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                        if chip_btn(ui, "Subscribed", self.ws_mode_subs, 22.0) {
+                            self.start_ws_subs(1);
+                        }
+                        for tag in ["", "Rain", "Space", "Anime", "Cyberpunk", "Nature", "Lo-fi"] {
+                            let lbl = if tag.is_empty() { "All" } else { tag };
+                            let on = !self.ws_mode_subs && self.ws_query == tag;
+                            if chip_btn(ui, lbl, on, 22.0) {
+                                self.ws_query = tag.into();
+                                self.start_ws_search(1);
+                            }
+                        }
+                    });
+
+                    // Row 3: 3x2 Wallpaper Grid (exact computed bounds!)
+                    let grid_top = content_y + 32.0;
+                    let nav_h = 30.0;
+                    let grid_bot = content_bot - nav_h - 4.0;
+                    let gh = (grid_bot - grid_top).max(120.0);
+
+                    if self.ws_loading {
+                        let cpos = Pos2::new(x0 + sw * 0.5, grid_top + gh * 0.5);
+                        root_ui.painter().text(cpos, egui::Align2::CENTER_CENTER, "Searching Workshop…", egui::FontId::proportional(13.5), c_muted);
+                    } else if self.ws_items.is_empty() {
+                        let cpos = Pos2::new(x0 + sw * 0.5, grid_top + gh * 0.5);
+                        root_ui.painter().text(cpos, egui::Align2::CENTER_CENTER, "No wallpapers found", egui::FontId::proportional(13.5), c_muted);
+                    } else {
+                        let start_i = self.ws_subpage * 6;
+                        let end_i = (start_i + 6).min(self.ws_items.len());
+                        let page_items: Vec<WorkshopItem> = if start_i < self.ws_items.len() {
+                            self.ws_items[start_i..end_i].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.fetch_visible_ws_thumbs(&page_items);
+
+                        let gap = 8.0;
+                        let cw = ((inner_w - gap * 2.0) / 3.0).floor();
+                        let ch = ((gh - gap) / 2.0).floor();
+
+                        for (k, it) in page_items.iter().enumerate() {
+                            let (col, row) = ((k % 3) as f32, (k / 3) as f32);
+                            let cr = Rect::from_min_size(Pos2::new(x0 + pad + col * (cw + gap), grid_top + row * (ch + gap)), Vec2::new(cw, ch));
+                            let g_idx = start_i + k;
+                            let resp = root_ui.interact(cr, egui::Id::new(("ws_card", g_idx)), egui::Sense::click());
+                            let hov = resp.hovered();
+
+                            let card_bg = if hov { c_elev } else { c_card };
+                            let card_bd = if hov { c_accent } else { c_border };
+                            root_ui.painter().rect_filled(cr, CornerRadius::same(8), card_bg);
+
+                            let cap_h = 34.0;
+                            let img_r = Rect::from_min_size(Pos2::new(cr.min.x + 4.0, cr.min.y + 4.0), Vec2::new(cw - 8.0, (ch - cap_h - 4.0).max(40.0)));
+                            root_ui.painter().rect_filled(img_r, CornerRadius::same(5), Color32::from_rgb(8, 10, 15));
+                            if let Some(tex) = self.ws_thumbs.get(&it.id) {
+                                root_ui.painter().image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            }
+
+                            let is_act = self.dl_active.as_ref().map(|a| a.id == it.id).unwrap_or(false);
+                            let q_pos = self.dl_queue.iter().position(|q| q.id == it.id);
+                            let alr = self.videos.iter().any(|v| v.name.contains(&it.id));
+
+                            // Status pill on thumbnail top-right
+                            if is_act || q_pos.is_some() || alr {
+                                let (ptxt, pbg, pfg) = if is_act {
+                                    (format!("{:.0}%", self.dl_pct * 100.0), c_accent, Color32::WHITE)
+                                } else if let Some(qp) = q_pos {
+                                    (format!("#{}", qp + 1), c_amber, Color32::BLACK)
+                                } else {
+                                    ("Saved".into(), Color32::from_rgb(18, 52, 39), c_green)
+                                };
+                                let pill = Rect::from_min_size(Pos2::new(img_r.max.x - 42.0, img_r.min.y + 4.0), Vec2::new(38.0, 15.0));
+                                root_ui.painter().rect_filled(pill, CornerRadius::same(7), pbg);
+                                root_ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, ptxt, egui::FontId::proportional(9.0), pfg);
+                            }
+
+                            let td: String = if it.title.chars().count() > 21 {
+                                format!("{}…", it.title.chars().take(20).collect::<String>())
+                            } else {
+                                it.title.clone()
+                            };
+                            root_ui.painter().text(Pos2::new(cr.min.x + 8.0, img_r.max.y + 10.0), egui::Align2::LEFT_CENTER, &td, egui::FontId::proportional(11.0), c_text);
+                            let sz_s = if it.size > 0 { human_size(it.size) } else { "Workshop".into() };
+                            root_ui.painter().text(Pos2::new(cr.min.x + 8.0, img_r.max.y + 23.0), egui::Align2::LEFT_CENTER, &sz_s, egui::FontId::proportional(9.5), c_dim);
+
+                            root_ui.painter().rect_stroke(cr, CornerRadius::same(8), Stroke::new(if hov { 1.5 } else { 1.0 }, card_bd), StrokeKind::Inside);
+
+                            if resp.clicked() {
+                                self.ws_selected = g_idx;
+                                self.ws_detail_open = true;
+                            }
+                        }
+
+                        // Row 4: Pagination bar
+                        let nav_r = Rect::from_min_size(Pos2::new(x0 + pad, grid_bot + 4.0), Vec2::new(inner_w, nav_h));
+                        let mut n_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(nav_r));
+                        n_ui.horizontal_centered(|ui| {
+                            let can_prev = self.ws_subpage > 0 || self.ws_page > 1;
+                            if ui.add_enabled(can_prev && !self.ws_loading, egui::Button::new(egui::RichText::new("‹ Prev").size(11.0)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(6))).clicked() {
+                                if self.ws_subpage > 0 {
+                                    self.ws_subpage -= 1;
+                                } else if self.ws_page > 1 {
+                                    if self.ws_mode_subs { self.start_ws_subs(self.ws_page - 1); } else { self.start_ws_search(self.ws_page - 1); }
+                                }
+                            }
+                            ui.label(egui::RichText::new(format!("Page {}.{}", self.ws_page, self.ws_subpage + 1)).size(11.0).color(c_muted));
+                            if ui.add_enabled(!self.ws_loading, egui::Button::new(egui::RichText::new("Next ›").size(11.0)).fill(c_elev).stroke(Stroke::new(1.0, c_border)).corner_radius(CornerRadius::same(6))).clicked() {
+                                if (self.ws_subpage + 1) * 6 < self.ws_items.len() {
+                                    self.ws_subpage += 1;
+                                } else if self.ws_mode_subs {
+                                    self.start_ws_subs(self.ws_page + 1);
+                                } else {
+                                    self.start_ws_search(self.ws_page + 1);
+                                }
+                            }
+                            if self.dl_active.is_some() || !self.dl_queue.is_empty() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let qt = if self.dl_queue.is_empty() { self.dl_stage.clone() } else { format!("{} · {} queued", self.dl_stage, self.dl_queue.len()) };
+                                    ui.label(egui::RichText::new(qt).size(10.5).color(c_accent));
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+
+            Tab::Downloads => {
+                let pad = 12.0;
+                let inner_w = sw - pad * 2.0;
+
+                // Top Card: Active Transfer
+                let top_h = 84.0;
+                let top_card = Rect::from_min_size(Pos2::new(x0 + pad, body_y + pad), Vec2::new(inner_w, top_h));
+                root_ui.painter().rect_filled(top_card, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(top_card, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+
+                let mut t_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(top_card.shrink2(Vec2::new(14.0, 10.0))));
+                if let Some(act) = self.dl_active.clone() {
+                    t_ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Active Download").size(12.0).strong().color(c_accent));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(format!("{:.0}%", self.dl_pct * 100.0)).size(11.5).strong().color(c_text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("Cancel").size(10.5).color(c_red)).fill(Color32::from_rgb(64, 24, 28)).stroke(Stroke::new(1.0, c_red)).corner_radius(CornerRadius::same(5))).clicked() {
+                                self.dl_cancel.store(true, Ordering::SeqCst);
+                            }
+                        });
+                    });
+                    t_ui.add_space(2.0);
+                    t_ui.label(egui::RichText::new(&act.title).size(13.0).strong().color(c_text));
+                    t_ui.add_space(4.0);
+                    let (pb_r, _) = t_ui.allocate_exact_size(Vec2::new(t_ui.available_width(), 8.0), egui::Sense::hover());
+                    t_ui.painter().rect_filled(pb_r, CornerRadius::same(4), c_elev);
+                    t_ui.painter().rect_filled(
+                        Rect::from_min_size(pb_r.min, Vec2::new(pb_r.width() * self.dl_pct.clamp(0.02, 1.0), pb_r.height())),
+                        CornerRadius::same(4),
+                        c_accent,
+                    );
+                } else {
+                    t_ui.add_space(16.0);
+                    t_ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("No active download").size(13.0).strong().color(c_muted));
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new("Browse Workshop to add wallpapers to your queue").size(11.0).color(c_dim));
+                    });
+                }
+
+                // Lower Split: Queue | History
+                let low_y = top_card.max.y + 10.0;
+                let low_h = (body_y + body_h - pad - low_y).max(120.0);
+                let col_gap = 10.0;
+                let col_w = (inner_w - col_gap) * 0.5;
+                let q_card = Rect::from_min_size(Pos2::new(x0 + pad, low_y), Vec2::new(col_w, low_h));
+                let h_card = Rect::from_min_size(Pos2::new(q_card.max.x + col_gap, low_y), Vec2::new(col_w, low_h));
+
+                let mut remove_idx = None;
+                let mut retry_item = None;
+
+                // Queue Card
+                root_ui.painter().rect_filled(q_card, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(q_card, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+                let mut qu_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(q_card.shrink2(Vec2::new(12.0, 10.0))));
+                qu_ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Up Next ({})", self.dl_queue.len())).size(12.0).strong().color(c_text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.dl_queue.is_empty() && ui.add(egui::Button::new(egui::RichText::new("Clear").size(10.0).color(c_muted)).fill(c_elev).corner_radius(CornerRadius::same(5))).clicked() {
+                            self.dl_queue.clear();
+                        }
+                    });
+                });
+                qu_ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("dl_q_sc").max_height(low_h - 46.0).show(&mut qu_ui, |ui| {
+                    if self.dl_queue.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| { ui.label(egui::RichText::new("Queue is empty").size(11.5).color(c_dim)); });
+                    }
+                    for (idx, q) in self.dl_queue.iter().enumerate() {
+                        let row_r = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::hover()).0;
+                        ui.painter().rect_filled(row_r, CornerRadius::same(6), c_elev);
+                        let td: String = if q.title.chars().count() > 22 { format!("{}…", q.title.chars().take(21).collect::<String>()) } else { q.title.clone() };
+                        ui.painter().text(Pos2::new(row_r.min.x + 8.0, row_r.center().y), egui::Align2::LEFT_CENTER, format!("#{}  {}", idx + 1, td), egui::FontId::proportional(11.0), c_text);
+                        let xr = Rect::from_min_size(Pos2::new(row_r.max.x - 24.0, row_r.min.y + 4.0), Vec2::new(20.0, 22.0));
+                        let x_resp = ui.interact(xr, egui::Id::new(("q_rm", idx)), egui::Sense::click());
+                        ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(14.0), if x_resp.hovered() { c_red } else { c_dim });
+                        if x_resp.clicked() { remove_idx = Some(idx); }
+                        ui.add_space(4.0);
+                    }
+                });
+
+                // History Card
+                root_ui.painter().rect_filled(h_card, CornerRadius::same(9), c_card);
+                root_ui.painter().rect_stroke(h_card, CornerRadius::same(9), Stroke::new(1.0, c_border), StrokeKind::Inside);
+                let mut hi_ui = root_ui.new_child(egui::UiBuilder::new().max_rect(h_card.shrink2(Vec2::new(12.0, 10.0))));
+                hi_ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("History ({})", self.dl_history.len())).size(12.0).strong().color(c_text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.dl_history.is_empty() && ui.add(egui::Button::new(egui::RichText::new("Clear").size(10.0).color(c_muted)).fill(c_elev).corner_radius(CornerRadius::same(5))).clicked() {
+                            self.dl_history.clear();
+                        }
+                    });
+                });
+                hi_ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("dl_h_sc").max_height(low_h - 46.0).show(&mut hi_ui, |ui| {
+                    if self.dl_history.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| { ui.label(egui::RichText::new("No completed downloads").size(11.5).color(c_dim)); });
+                    }
+                    for (idx, h) in self.dl_history.iter().enumerate() {
+                        let (row_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), egui::Sense::hover());
+                        ui.painter().rect_filled(row_r, CornerRadius::same(6), c_elev);
+                        let (tag, tc, bgc) = if h.ok { ("OK", c_green, Color32::from_rgb(18, 48, 37)) } else { ("ERR", c_red, Color32::from_rgb(64, 24, 28)) };
+                        let pill = Rect::from_min_size(Pos2::new(row_r.min.x + 6.0, row_r.min.y + 6.0), Vec2::new(28.0, 15.0));
+                        ui.painter().rect_filled(pill, CornerRadius::same(5), bgc);
+                        ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, tag, egui::FontId::proportional(8.5), tc);
+                        let td: String = if h.item.title.chars().count() > 18 { format!("{}…", h.item.title.chars().take(17).collect::<String>()) } else { h.item.title.clone() };
+                        ui.painter().text(Pos2::new(pill.max.x + 6.0, pill.center().y), egui::Align2::LEFT_CENTER, &td, egui::FontId::proportional(11.0), c_text);
+                        let info_s: String = if h.info.chars().count() > 34 { format!("{}…", h.info.chars().take(33).collect::<String>()) } else { h.info.clone() };
+                        ui.painter().text(Pos2::new(row_r.min.x + 8.0, row_r.max.y - 9.0), egui::Align2::LEFT_CENTER, &info_s, egui::FontId::proportional(9.5), c_dim);
+                        if !h.ok {
+                            let rr = Rect::from_min_size(Pos2::new(row_r.max.x - 44.0, row_r.min.y + 6.0), Vec2::new(38.0, 16.0));
+                            let resp = ui.interact(rr, egui::Id::new(("h_rt", idx)), egui::Sense::click());
+                            ui.painter().rect_filled(rr, CornerRadius::same(5), if resp.hovered() { c_accent } else { c_acc_bg });
+                            ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "Retry", egui::FontId::proportional(9.0), Color32::WHITE);
+                            if resp.clicked() { retry_item = Some(h.item.clone()); }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+
+                if let Some(ri) = remove_idx { self.dl_queue.remove(ri); }
+                if let Some(it) = retry_item { self.enqueue_ws_download(it); }
+            }
+        }
+
+        // --- Footer Status Bar (26px) ---
+        let fy = y0 + sh - fh;
+        let footer_r = Rect::from_min_size(Pos2::new(x0, fy), Vec2::new(sw, fh));
+        root_ui.painter().rect_filled(footer_r, CornerRadius::ZERO, c_bar);
+        root_ui.painter().line_segment([Pos2::new(x0, fy), Pos2::new(x0 + sw, fy)], Stroke::new(1.0, c_border));
+
+        let dot_c = if self.busy || self.dl_active.is_some() { c_accent } else if self.upload_running.load(Ordering::SeqCst) { c_green } else { c_dim };
+        root_ui.painter().circle_filled(Pos2::new(x0 + 14.0, fy + fh * 0.5), 3.2, dot_c);
+        let st_disp: String = if self.status.chars().count() > 54 {
+            format!("{}…", self.status.chars().take(53).collect::<String>())
+        } else {
+            self.status.clone()
+        };
+        root_ui.painter().text(Pos2::new(x0 + 23.0, fy + fh * 0.5), egui::Align2::LEFT_CENTER, &st_disp, egui::FontId::proportional(11.0), c_muted);
+
+        let hint = if self.tab == Tab::Workshop { "Y: Keyboard  ·  START+SELECT: Quit" } else { "START+SELECT: Quit" };
+        root_ui.painter().text(Pos2::new(x0 + sw - 12.0, fy + fh * 0.5), egui::Align2::RIGHT_CENTER, hint, egui::FontId::proportional(10.0), c_dim);
+    }
+}
+impl eframe::App for LiveWallApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) { let ctx = ui.ctx().clone(); self.draw_ui(&ctx, ui); }
+}
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("LiveWall").with_inner_size([640.0, 480.0]), ..Default::default() };
+    eframe::run_native("LiveWall", options, Box::new(|cc| Ok(Box::new(LiveWallApp::new(cc)))))
+}

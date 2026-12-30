@@ -1,0 +1,16 @@
+target/
+LiveWall.muxapp
+.cargo/config.toml
+pkg/LiveWall/livewall
+pkg/LiveWall/tools/DepotDownloader
+pkg/LiveWall/tools/ffmpeg
+pkg/LiveWall/tools/ffprobe
+pkg/LiveWall/tools/scene-baker
+pkg/LiveWall/assets/we_assets/
+pkg/LiveWall/data/
+pkg/LiveWall/videos/
+pkg/LiveWall/thumbs/
+pkg/LiveWall/cache/
+**/__pycache__/
+*.pyc
+*.tmp
