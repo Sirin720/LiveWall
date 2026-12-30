@@ -451,37 +451,32 @@ fn ensure_livewall_base_theme(app_dir: &Path, tw: u32, th: u32, force_reset: boo
     Ok(theme_dir)
 }
 
-fn sync_grid_logos(app_dir: &Path, layout: GamesLayout, tw: u32, th: u32) {
-    let grid_dir = Path::new("/mnt/mmc/MUOS/info/catalogue/Folder/grid");
-    if !grid_dir.is_dir() { return; }
-    let orig_dir = app_dir.join("data/grid_originals");
-    let _ = fs::create_dir_all(&orig_dir);
+fn sync_grid_logos(_app_dir: &Path, layout: GamesLayout, tw: u32, th: u32) {
+    let src_dir = Path::new("/mnt/mmc/MUOS/info/catalogue/Folder/grid");
+    if !src_dir.is_dir() { return; }
+    // Write ONLY inside the dedicated LiveWall theme so global catalogue logos stay 100% untouched!
+    let dst_dir = Path::new(THEMES_ROOT).join(LIVE_THEME_NAME).join("catalogue/Folder/grid");
+    let _ = fs::create_dir_all(&dst_dir);
 
-    // Balanced compact target sizes (visual-area normalized so square logos never look huge!)
     let sc = ((tw as f32 / 640.0).min(th as f32 / 480.0)).clamp(0.75, 2.2);
     let (max_w, max_h, max_area): (f32, f32, f32) = match layout {
         GamesLayout::Grid4x2 => (108.0 * sc, 68.0 * sc, 5400.0 * sc * sc),
         _ => (136.0 * sc, 86.0 * sc, 8600.0 * sc * sc),
     };
 
-    let Ok(rd) = fs::read_dir(grid_dir) else { return; };
+    let Ok(rd) = fs::read_dir(src_dir) else { return; };
     for entry in rd.flatten() {
-        let dst = entry.path();
-        let is_png = dst.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
-        if !dst.is_file() || !is_png { continue; }
-        let Some(fname) = dst.file_name() else { continue; };
-        let orig = orig_dir.join(fname);
-        if !orig.is_file() {
-            let _ = fs::copy(&dst, &orig);
-        }
-        let src = if orig.is_file() { &orig } else { &dst };
-        let Ok(bytes) = fs::read(src) else { continue; };
+        let sp = entry.path();
+        let is_png = sp.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
+        if !sp.is_file() || !is_png { continue; }
+        let Some(fname) = sp.file_name() else { continue; };
+        let dst = dst_dir.join(fname);
+        let Ok(bytes) = fs::read(&sp) else { continue; };
         let Ok(dyn_img) = image::load_from_memory(&bytes) else { continue; };
         let rgba = dyn_img.to_rgba8();
         let (iw, ih) = (rgba.width(), rgba.height());
         if iw == 0 || ih == 0 { continue; }
 
-        // Trim transparent padding around the actual logo
         let (mut x0, mut y0, mut x1, mut y1) = (iw, ih, 0u32, 0u32);
         for y in 0..ih {
             for x in 0..iw {
@@ -497,7 +492,6 @@ fn sync_grid_logos(app_dir: &Path, layout: GamesLayout, tw: u32, th: u32) {
         let (cw, ch) = (x1 - x0, y1 - y0);
         let cropped = image::imageops::crop_imm(&rgba, x0, y0, cw, ch).to_image();
 
-        // Scale to fit both bounding box AND uniform visual area
         let s_box = (max_w / cw as f32).min(max_h / ch as f32);
         let s_area = (max_area / (cw as f32 * ch as f32)).sqrt();
         let scale = s_box.min(s_area).min(1.0);
