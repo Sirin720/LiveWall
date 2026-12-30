@@ -51,6 +51,7 @@ To remove it cleanly, switch to another theme and delete `MUOS/application/LiveW
 - `scene.pkg` rendering is only tested on Mali-G31. Some scenes with unsupported shaders fail and log to `/tmp/lw_baker.log`. Video and Free downloads are unaffected.
 - Copyrighted Wallpaper Engine assets are not bundled in the `.muxapp`.
 - The `Free` tab scrapes `motionbgs.com` and may break if the site changes.
+- Converting 4K videos (especially 60fps) can take a while on the handheld.
 
 ## Built with
 
