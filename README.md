@@ -55,11 +55,13 @@ To remove it cleanly, switch to another theme and delete `MUOS/application/LiveW
 
 ## Built with
 
-- Rust + `egui` (`eframe-muos` SDL2/GLES3 bridge)
-- `apolline-scene` (scene rendering)
-- `DepotDownloader` (Steam Workshop downloads)
-- `FFmpeg` (static ARM64 build with `libx264`)
-- Python 3 helper scripts and `WenQuanYi Micro Hei` fallback font
+- [egui](https://github.com/emilk/egui) by [emilk](https://github.com/emilk) (with the [crmne/egui](https://github.com/crmne/egui) fork) — UI framework via `eframe-muos`
+- [apolline-scene](https://github.com/Pisosenie/apolline-scene) by [Pisosenie](https://github.com/Pisosenie) — Wallpaper Engine `scene.pkg` OpenGL ES renderer
+- [DepotDownloader](https://github.com/SteamRE/DepotDownloader) by [SteamRE](https://github.com/SteamRE) — Steam Workshop downloader
+- [FFmpeg](https://ffmpeg.org/) ([static ARM64 build](https://johnvansickle.com/ffmpeg/) by John Van Sickle) — `libx264` video encoding
+- [MustardOS](https://github.com/MustardOS/MustardOS) — base theme structure and launcher integration
+- [WenQuanYi Micro Hei](https://sourceforge.net/projects/wqy/) — fallback Unicode/CJK font
+- [motionbgs.com](https://motionbgs.com/) — free live wallpaper catalog
 
 ## License
 
