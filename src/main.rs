@@ -216,15 +216,15 @@ fn human_size(bytes: u64) -> String { if bytes >= 1048576 { format!("{:.1} MB", 
 fn ffmpeg_bin(app_dir: &Path) -> PathBuf { let p = app_dir.join("tools/ffmpeg"); if p.is_file() { p } else { PathBuf::from("ffmpeg") } }
 fn ffprobe_bin(app_dir: &Path) -> PathBuf { let p = app_dir.join("tools/ffprobe"); if p.is_file() { p } else { PathBuf::from("ffprobe") } }
 fn aspect_scale_vf(w: u32, h: u32, tw: u32, th: u32) -> String {
-    if w == 0 || h == 0 { return format!("scale={tw}:{th}:flags=bicubic:force_original_aspect_ratio=increase,scale=trunc(iw/2)*2:trunc(ih/2)*2"); }
+    if w == 0 || h == 0 { return format!("scale={tw}:{th}:flags=fast_bilinear:force_original_aspect_ratio=increase,scale=trunc(iw/2)*2:trunc(ih/2)*2"); }
     let ar = w as f32 / h as f32;
     let tar = tw as f32 / th as f32;
     if ar > tar + 0.05 {
-        format!("scale=-2:{th}:flags=bicubic")
+        format!("scale=-2:{th}:flags=fast_bilinear")
     } else if ar < tar - 0.05 {
-        format!("scale={tw}:-2:flags=bicubic")
+        format!("scale={tw}:-2:flags=fast_bilinear")
     } else {
-        format!("scale={tw}:{th}:flags=bicubic")
+        format!("scale={tw}:{th}:flags=fast_bilinear")
     }
 }
 fn is_already_optimized(ext: &str, m: &VideoMeta, tw: u32, th: u32) -> bool {
@@ -348,7 +348,7 @@ fn load_or_make_thumb(item: &VideoItem, thumbs_dir: &Path) -> Option<ColorImage>
     let tp = thumbs_dir.join(format!("{}_tf.jpg", thumb_key(item)));
     if tp.is_file() { if let Some(im) = decode_image_file(&tp) { return Some(im); } }
     for ss in ["0.5", "0"] {
-        let ok = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-ss", ss, "-i"]).arg(&item.path).args(["-frames:v", "1", "-vf", "scale=360:240:flags=bicubic:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-q:v", "5"]).arg(&tp).status().map(|s| s.success()).unwrap_or(false);
+        let ok = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-ss", ss, "-i"]).arg(&item.path).args(["-frames:v", "1", "-vf", "scale=360:240:flags=fast_bilinear:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-q:v", "5"]).arg(&tp).status().map(|s| s.success()).unwrap_or(false);
         if ok && tp.is_file() { if let Some(im) = decode_image_file(&tp) { return Some(im); } }
     }
     None
@@ -359,7 +359,7 @@ fn load_or_make_anim(item: &VideoItem, thumbs_dir: &Path) -> Vec<ColorImage> {
     for i in 1..=6 { let p = thumbs_dir.join(format!("{}_af{}.jpg", key, i)); if p.is_file() { if let Some(im) = decode_image_file(&p) { cached.push(im); } } }
     if cached.len() >= 2 { return cached; }
     let pattern = thumbs_dir.join(format!("{}_af%d.jpg", key));
-    let _ = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-skip_frame", "nokey", "-t", "9", "-i"]).arg(&item.path).args(["-vf", "fps=0.7,scale=320:210:flags=bicubic:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-frames:v", "6", "-q:v", "6"]).arg(&pattern).status();
+    let _ = Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-skip_frame", "nokey", "-t", "9", "-i"]).arg(&item.path).args(["-vf", "fps=0.7,scale=320:210:flags=fast_bilinear:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-frames:v", "6", "-q:v", "6"]).arg(&pattern).status();
     let mut out = Vec::new();
     for i in 1..=6 { let p = thumbs_dir.join(format!("{}_af{}.jpg", key, i)); if p.is_file() { if let Some(im) = decode_image_file(&p) { out.push(im); } } }
     out
@@ -666,10 +666,10 @@ fn build_ffmpeg_filter(s: &AppSettings, tw: u32, th: u32) -> String {
     match s.fit {
         FitMode::Cover => {
             let pos = s.crop_pos.clamp(0.0, 1.0);
-            parts.push(format!("scale={tw}:{th}:flags=bicubic:force_original_aspect_ratio=increase,crop={tw}:{th}:'(iw-ow)*{pos:.3}':'(ih-oh)*{pos:.3}'", tw = tw, th = th, pos = pos));
+            parts.push(format!("scale={tw}:{th}:flags=fast_bilinear:force_original_aspect_ratio=increase,crop={tw}:{th}:'(iw-ow)*{pos:.3}':'(ih-oh)*{pos:.3}'", tw = tw, th = th, pos = pos));
         }
-        FitMode::Fit => parts.push(format!("scale={tw}:{th}:flags=bicubic:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black")),
-        FitMode::Stretch => parts.push(format!("scale={tw}:{th}:flags=bicubic")),
+        FitMode::Fit => parts.push(format!("scale={tw}:{th}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black")),
+        FitMode::Stretch => parts.push(format!("scale={tw}:{th}:flags=fast_bilinear")),
     }
     if (s.brightness - 1.0).abs() > 0.01 { parts.push(format!("eq=brightness={:.3}", (s.brightness - 1.0) * 0.55)); }
     if s.shade != ShadeLevel::Off { parts.push(format!("drawbox=x=0:y=ih-ih*0.11:w=iw:h=ih*0.11:color=black@{:.2}:t=fill", s.shade.alpha())); }
@@ -683,7 +683,10 @@ fn run_ffmpeg_encode(ff: &Path, item: &VideoItem, s: &AppSettings, vf: &str, cap
     cmd.arg("-i").arg(&item.path);
     if s.length_sec > 0 { cmd.args(["-t", &s.length_sec.to_string()]); }
     cmd.args(["-threads", "4"]);
-    if !vf.is_empty() { cmd.args(["-vf", vf, "-pix_fmt", "yuv420p"]); if cap30 { cmd.args(["-r", "30"]); } }
+    if !vf.is_empty() {
+        let vf_use = if cap30 { format!("fps=30,{vf}") } else { vf.to_string() };
+        cmd.args(["-vf", &vf_use, "-pix_fmt", "yuv420p"]);
+    }
     cmd.arg("-an").args(codec_args).args(["-movflags", "+faststart"]).arg(out_path);
     match cmd.output() {
         Ok(o) if o.status.success() => Ok(()),
@@ -930,10 +933,11 @@ impl LiveWallApp {
                 let final_p = parent.join(format!("{}.mp4", stem));
                 let tmp_p = parent.join(format!("{}.opt_tmp.mp4", stem));
                 let _ = tx.send(WorkerMsg::OptProgress(format!("Auto-optimizing {}...", it.name.chars().take(20).collect::<String>())));
+                let mut vf_ao = aspect_scale_vf(m.width, m.height, tw, th);
+                if m.fps > 31.0 { vf_ao = format!("fps=30,{vf_ao}"); }
                 let mut cmd = Command::new(&ff_bin);
                 cmd.args(["-y", "-nostdin", "-loglevel", "error", "-threads", "4", "-i"]).arg(&it.path)
-                   .args(["-threads", "4", "-vf", &aspect_scale_vf(m.width, m.height, tw, th), "-pix_fmt", "yuv420p", "-an"]);
-                if m.fps > 31.0 { cmd.args(["-r", "30"]); }
+                   .args(["-threads", "4", "-vf", &vf_ao, "-pix_fmt", "yuv420p", "-an"]);
                 let ok = cmd.args(["-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-profile:v", "high", "-level", "4.0", "-movflags", "+faststart"])
                     .arg(&tmp_p).status().map(|s| s.success()).unwrap_or(false);
                 if ok && tmp_p.is_file() {
@@ -1015,7 +1019,7 @@ impl LiveWallApp {
                 (320, 240)
             };
 
-            let vf = format!("scale={pw}:{ph}:flags=bicubic");
+            let vf = format!("scale={pw}:{ph}:flags=fast_bilinear");
             let Ok(mut ch) = Command::new(&ff_bin)
                 .args(["-nostdin", "-loglevel", "error", "-threads", "2", "-stream_loop", "-1", "-re", "-i"])
                 .arg(&item.path)
@@ -1318,10 +1322,11 @@ impl LiveWallApp {
                         let _ = tx.send(WorkerMsg::WsDownloadProgress(0.95, "[2/2] Copying verified 640x480 video...".into()));
                         Command::new("ffmpeg").args(["-y", "-nostdin", "-loglevel", "error", "-i"]).arg(&vid).args(["-c:v", "copy", "-an", "-movflags", "+faststart"]).arg(&out_p).status().map(|s| s.success()).unwrap_or(false)
                     } else {
+                        let mut vf_ws = aspect_scale_vf(meta.width, meta.height, tw, th);
+                        if meta.fps > 31.0 { vf_ws = format!("fps=30,{vf_ws}"); }
                         let mut fc = Command::new(&ff_bin);
                         fc.args(["-y", "-nostdin", "-loglevel", "error", "-threads", "4", "-i"]).arg(&vid)
-                          .args(["-threads", "4", "-vf", &aspect_scale_vf(meta.width, meta.height, tw, th), "-pix_fmt", "yuv420p", "-an"]);
-                        if meta.fps > 31.0 { fc.args(["-r", "30"]); }
+                          .args(["-threads", "4", "-vf", &vf_ws, "-pix_fmt", "yuv420p", "-an"]);
                         fc.args(["-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-profile:v", "high", "-level", "4.0", "-movflags", "+faststart", "-progress", "pipe:1"]).arg(&out_p)
                           .stdout(Stdio::piped()).stderr(Stdio::null());
                         if let Ok(mut proc) = fc.spawn() {

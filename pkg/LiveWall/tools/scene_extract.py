@@ -68,13 +68,13 @@ def carve_image_from_tex(tex_path, out_dir):
 def make_mp4_from_video_or_gif(src, dst, tw=640, th=480):
     ff = ff_bin()
     cmd = [ff, "-y", "-nostdin", "-loglevel", "error", "-threads", "4", "-i", src,
-           "-threads", "4", "-vf", f"scale={tw}:{th}:flags=bicubic:force_original_aspect_ratio=increase,crop={tw}:{th}",
+           "-threads", "4", "-vf", f"scale={tw}:{th}:flags=fast_bilinear:force_original_aspect_ratio=increase,crop={tw}:{th}",
            "-pix_fmt", "yuv420p", "-an"] + codec_args(ff) + ["-movflags", "+faststart", dst]
     return subprocess.run(cmd).returncode == 0
 
 def make_mp4_from_image(img_path, dst, secs=12):
     ff = ff_bin()
-    vf = "scale=704:528:flags=bicubic:force_original_aspect_ratio=increase,crop=704:528,crop=640:480:'32+24*sin(2*PI*t/12)':'24+16*cos(2*PI*t/12)'"
+    vf = "scale=704:528:flags=fast_bilinear:force_original_aspect_ratio=increase,crop=704:528,crop=640:480:'32+24*sin(2*PI*t/12)':'24+16*cos(2*PI*t/12)'"
     cmd = [ff, "-y", "-nostdin", "-loglevel", "error", "-loop", "1", "-t", str(secs), "-i", img_path,
            "-threads", "4", "-vf", vf, "-r", "24", "-pix_fmt", "yuv420p", "-an"] + codec_args(ff) + ["-movflags", "+faststart", dst]
     return subprocess.run(cmd).returncode == 0
